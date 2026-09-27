@@ -1,0 +1,11 @@
+/target
+
+# Godot
+examples/godot-demo/.godot/
+examples/godot-demo/bin/*
+!examples/godot-demo/bin/.gitkeep
+*.translation
+
+# OS
+.DS_Store
+Thumbs.db

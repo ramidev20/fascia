@@ -1,0 +1,24 @@
+[package]
+name = "fascia-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone native preview tool for fascia-core chains, with no game engine required."
+
+[[bin]]
+name = "fascia-viewer"
+path = "src/main.rs"
+
+[dependencies]
+fascia-core = { path = "../../core" }
+glam = ">=0.27.0"
+winit = ">=0.30.0"
+wgpu = ">=0.20.0"
+egui = ">=0.28.0"
+egui-wgpu = ">=0.28.0"
+egui-winit = ">=0.28.0"
+pollster = ">=0.3.0"
+bytemuck = { version = ">=1.14.0", features = ["derive"] }
+env_logger = ">=0.11.0"
+gltf = ">=1.4.0"
