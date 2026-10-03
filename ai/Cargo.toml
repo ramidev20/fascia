@@ -1,0 +1,17 @@
+[package]
+name = "fascia-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Model-agnostic AI tool layer for Fascia: a typed tool API, provider adapters (OpenAI-compatible and Anthropic), and the agent loop."
+
+[lib]
+name = "fascia_ai"
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = ">=1.0.0"
+ureq = ">=3.0.0"
+sha2 = ">=0.10.0"
+getrandom = ">=0.3.0"

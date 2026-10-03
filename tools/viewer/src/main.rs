@@ -1,46 +1,57 @@
 mod action;
+mod ai_host;
+mod ai_panel;
 mod animation;
+mod bundle;
 mod camera;
+mod editor;
+mod exchange;
 mod gpu;
+mod keyframe;
+mod markdown;
 mod mesh;
 mod pose;
 mod rig;
 mod scene;
+mod settings;
 mod skeleton;
 mod skinned_mesh;
 mod ui;
+mod viewport;
 
+use ai_panel::{AiAction, AiPanel};
 use animation::AnimationState;
 use camera::Camera;
-use fascia_core::{Chain, ChainParams, PlaneCollider, Vec3};
-use glam::Mat4;
-use gpu::{CharacterGpu, GpuContext};
+use editor::Editor;
+use fascia_ai::mcp::McpServer;
+use fascia_ai::tools::DisplayMode;
+use fascia_ai::tools::ExportFormat;
+use glam::Vec3;
+use gpu::{CharacterGpu, GpuContext, MeshStyle};
+use keyframe::blend_poses;
+use settings::McpSettings;
+use skeleton::JointPose;
 use std::sync::Arc;
 use std::time::Instant;
+use viewport::ViewportState;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
-const FIXED_DT: f32 = 1.0 / 60.0;
+/// How long switching between a built-in and a custom clip (or between
+/// custom clips) takes to blend.
+const SOURCE_FADE_SECONDS: f32 = 0.35;
+/// Ghost poses drawn on each side of now, and how far apart (as a fraction
+/// of the clip) they are.
+const GHOST_STEPS: i32 = 3;
+const GHOST_SPACING: f32 = 0.08;
 
-fn build_chain(ui_state: &ui::UiState) -> Chain {
-    let rest_positions: Vec<Vec3> = (0..=ui_state.link_count)
-        .map(|i| Vec3::new(0.0, -(i as f32) * ui_state.link_spacing, 0.0))
-        .collect();
-
-    let params = ChainParams {
-        stiffness: ui_state.stiffness,
-        damping: ui_state.damping,
-        gravity: Vec3::from(ui_state.gravity),
-        external_force: Vec3::from(ui_state.wind),
-        max_angle: ui_state.max_angle_degrees.to_radians(),
-        solver_iterations: ui_state.solver_iterations,
-        substeps: ui_state.substeps,
-        collision_radius: ui_state.collision_radius,
-    };
-
-    Chain::from_rest_positions(&rest_positions, 1.0, params)
+/// What's driving the character.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Builtin,
+    Custom(usize),
 }
 
 struct AppState {
@@ -51,21 +62,38 @@ struct AppState {
     egui_renderer: egui_wgpu::Renderer,
 
     camera: Camera,
-    chain: Chain,
     ui_state: ui::UiState,
     animation: AnimationState,
+    editor: Editor,
+    ai: AiPanel,
+    viewport: ViewportState,
+
+    /// The pose on screen last frame, and a fade in progress from it.
+    shown_pose: Vec<JointPose>,
+    fade: Option<(Vec<JointPose>, f32)>,
+    source: Source,
+
+    /// The MCP server Claude Code connects to, its settings, why it isn't
+    /// running (if it isn't), and the calls it has handled.
+    mcp: Option<McpServer>,
+    mcp_settings: McpSettings,
+    mcp_error: Option<String>,
+    mcp_calls: Vec<ui::McpCall>,
+    /// A short message about the last import or export.
+    notice: Option<(String, Instant)>,
 
     last_frame: Instant,
-    physics_accumulator: f32,
-    /// Hair anchor from the previous frame, so the pinned root can glide to
-    /// the new one across the fixed steps instead of jumping once a frame.
-    last_anchor: Option<Vec3>,
-    /// Particle positions from just before the most recent physics step.
-    prev_positions: Vec<Vec3>,
     /// Exponentially smoothed frame time, so the stats panel doesn't flicker.
     smoothed_frame_seconds: f32,
-    dragging: bool,
-    last_cursor: Option<(f64, f64)>,
+}
+
+/// How long an import/export notice stays on screen.
+const NOTICE_SECONDS: f32 = 8.0;
+/// MCP calls remembered for the MCP menu.
+const MCP_LOG: usize = 50;
+
+fn default_camera(body_height: f32) -> Camera {
+    Camera::new(Vec3::new(0.0, body_height * 0.55, 0.0), body_height * 2.0)
 }
 
 impl AppState {
@@ -88,29 +116,170 @@ impl AppState {
         );
 
         let ui_state = ui::UiState::default();
-        let chain = build_chain(&ui_state);
-
-        let camera_target = Vec3::new(0.0, ui_state.body_height * 0.55, 0.0);
-        let camera_distance = ui_state.body_height * 1.8;
-
-        Self {
+        let mut state = Self {
             window,
             gpu,
             egui_ctx,
             egui_state,
             egui_renderer,
-            camera: Camera::new(camera_target, camera_distance),
-            chain,
+            camera: default_camera(ui_state.body_height),
             ui_state,
             animation: AnimationState::default(),
+            editor: Editor::new(settings::clips_dir()),
+            ai: AiPanel::default(),
+            viewport: ViewportState::default(),
+            shown_pose: Vec::new(),
+            fade: None,
+            source: Source::Builtin,
+            mcp: None,
+            mcp_settings: McpSettings::load(),
+            mcp_error: None,
+            mcp_calls: Vec::new(),
+            notice: None,
             last_frame: Instant::now(),
-            physics_accumulator: 0.0,
-            last_anchor: None,
-            prev_positions: Vec::new(),
             smoothed_frame_seconds: 1.0 / 60.0,
-            dragging: false,
-            last_cursor: None,
+        };
+        state.start_mcp();
+        state
+    }
+
+    /// (Re)starts the MCP server per the settings.
+    fn start_mcp(&mut self) {
+        self.mcp = None;
+        self.mcp_error = None;
+        if !self.mcp_settings.enabled {
+            return;
         }
+        match McpServer::start(self.mcp_settings.port, env!("CARGO_PKG_VERSION")) {
+            Ok(server) => self.mcp = Some(server),
+            Err(error) => self.mcp_error = Some(error),
+        }
+    }
+
+    /// Runs the tool calls MCP clients have sent since last time. Called
+    /// every frame, and between frames, so a client isn't kept waiting.
+    fn poll_mcp(&mut self) {
+        let Some(server) = &self.mcp else {
+            return;
+        };
+        let requests: Vec<_> = server.requests.try_iter().collect();
+        for request in requests {
+            let tool = request.command.tool_name();
+            let result = ai_host::execute(self, &request.command);
+            self.mcp_calls.push(ui::McpCall {
+                tool,
+                ok: result.is_ok(),
+                at: Instant::now(),
+            });
+            if self.mcp_calls.len() > MCP_LOG {
+                self.mcp_calls.remove(0);
+            }
+            request.respond(result);
+        }
+    }
+
+    fn notify(&mut self, message: String) {
+        self.notice = Some((message, Instant::now()));
+    }
+
+    /// The name of what's playing, for a default export file name.
+    fn playing_name(&self) -> String {
+        match self.editor.active_clip() {
+            Some(clip) => clip.name.clone(),
+            None => self.animation.clip.label().to_string(),
+        }
+    }
+
+    fn handle_file_action(&mut self, action: ui::FileAction) {
+        let folder = settings::exports_dir();
+        match action {
+            ui::FileAction::Import => {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Import animation")
+                    .add_filter("Animation (.fanim, .glb, .gltf)", &ai_host::IMPORTABLE);
+                if let Some(folder) = folder.filter(|f| f.exists()) {
+                    dialog = dialog.set_directory(folder);
+                }
+                if let Some(path) = dialog.pick_file() {
+                    let message = match ai_host::import_path(self, &path) {
+                        Ok(names) => format!("Imported {}", names.join(", ")),
+                        Err(error) => format!("Import failed: {error}"),
+                    };
+                    self.notify(message);
+                }
+            }
+            ui::FileAction::Export(format) => {
+                let (label, extension) = match format {
+                    ExportFormat::Fanim => ("Fascia animation", "fanim"),
+                    ExportFormat::Glb => ("glTF binary (Unity, Unreal, Godot, Blender)", "glb"),
+                    ExportFormat::Bvh => ("BVH motion capture", "bvh"),
+                };
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Export animation")
+                    .set_file_name(ai_host::export_file_name(&self.playing_name(), format))
+                    .add_filter(label, &[extension]);
+                if let Some(folder) = folder {
+                    let _ = std::fs::create_dir_all(&folder);
+                    dialog = dialog.set_directory(folder);
+                }
+                if let Some(path) = dialog.save_file() {
+                    let message = match ai_host::export_to(self, None, format, &path) {
+                        Ok(name) => format!("Exported {name} to {}", path.display()),
+                        Err(error) => format!("Export failed: {error}"),
+                    };
+                    self.notify(message);
+                }
+            }
+            ui::FileAction::OpenExportFolder => {
+                if let Some(folder) = folder {
+                    let _ = std::fs::create_dir_all(&folder);
+                    if let Err(error) =
+                        fascia_ai::oauth::open_browser(&folder.display().to_string())
+                    {
+                        self.notify(error);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_mcp_action(&mut self, action: ui::McpAction) {
+        match action {
+            ui::McpAction::SetEnabled(enabled) => self.mcp_settings.enabled = enabled,
+            ui::McpAction::SetPort(port) => self.mcp_settings.port = port,
+            ui::McpAction::CreateDesktopExtension => {
+                let message = match (std::env::current_exe(), settings::exports_dir()) {
+                    (Ok(exe), Some(folder)) => {
+                        let out = folder.join("Fascia.mcpb");
+                        match bundle::build_extension(&exe, &out, env!("CARGO_PKG_VERSION")) {
+                            Ok(()) => {
+                                let _ =
+                                    fascia_ai::oauth::open_browser(&folder.display().to_string());
+                                format!(
+                                    "Created {}: double-click it to install Fascia in Claude Desktop",
+                                    out.display()
+                                )
+                            }
+                            Err(error) => format!("Couldn't create the extension: {error}"),
+                        }
+                    }
+                    _ => "Couldn't find this program or a folder to save the extension in".into(),
+                };
+                self.notify(message);
+                return;
+            }
+            ui::McpAction::OpenClaudeConfigFolder => {
+                match bundle::claude_config_dir().filter(|dir| dir.exists()) {
+                    Some(dir) => {
+                        let _ = fascia_ai::oauth::open_browser(&dir.display().to_string());
+                    }
+                    None => self.notify("Claude Desktop's settings folder wasn't found; is Claude Desktop installed?".into()),
+                }
+                return;
+            }
+        }
+        let _ = self.mcp_settings.save();
+        self.start_mcp();
     }
 
     fn active_character(&self) -> &CharacterGpu {
@@ -120,73 +289,85 @@ impl AppState {
         }
     }
 
-    fn floor_collider(&self) -> Option<PlaneCollider> {
-        self.ui_state
-            .show_floor_collider
-            .then(|| PlaneCollider::new(Vec3::Y, self.ui_state.floor_height))
+    /// Runs the commands the AI assistant's turn has sent since last frame
+    /// against the scene, and passes its progress to the panel.
+    fn poll_ai(&mut self) {
+        let Some(turn) = self.ai.turn() else {
+            return;
+        };
+        let requests: Vec<_> = turn.requests.try_iter().collect();
+        for request in requests {
+            let result = ai_host::execute(self, &request.command);
+            request.respond(result);
+        }
+        let Some(turn) = self.ai.turn() else {
+            return;
+        };
+        let events: Vec<_> = turn.events.try_iter().collect();
+        for event in events {
+            self.ai.handle(event);
+        }
     }
 
-    /// Runs the chain at a fixed rate regardless of frame rate, gliding the
-    /// pinned root from last frame's anchor to this one across the steps
-    /// rather than teleporting it once per frame. Returns where the clock
-    /// sits between the last two physics states (0..1), for
-    /// `render_chain_positions`.
-    fn step_physics(&mut self, dt: f32, anchor: Vec3) -> f32 {
-        let from = self.last_anchor.replace(anchor).unwrap_or(anchor);
-        if self.ui_state.paused {
-            self.chain.set_root_position(anchor);
-            return 1.0;
-        }
-        let dt = dt.clamp(1e-6, 0.25);
-        // Time owed from earlier frames; each step below ends
-        // `simulated - backlog` seconds into this frame.
-        let backlog = self.physics_accumulator;
-        self.physics_accumulator += dt;
-        let floor = self.floor_collider();
-        let colliders: Vec<&dyn fascia_core::Collider> = match &floor {
-            Some(plane) => vec![plane],
-            None => vec![],
-        };
-        let mut simulated = 0.0;
-        while self.physics_accumulator >= FIXED_DT {
-            simulated += FIXED_DT;
-            let t = ((simulated - backlog) / dt).clamp(0.0, 1.0);
-            self.chain.set_root_position(from.lerp(anchor, t));
-            self.prev_positions.clear();
-            self.prev_positions
-                .extend(self.chain.particles.iter().map(|p| p.position));
-            self.chain.step(FIXED_DT, &colliders);
-            self.physics_accumulator -= FIXED_DT;
-        }
-        self.physics_accumulator / FIXED_DT
-    }
-
-    /// Chain positions to draw this frame. Drawing the raw latest physics
-    /// state judders whenever the display rate isn't a multiple of the
-    /// physics rate (at 144 Hz, frames alternate between zero and one step),
-    /// so blend the last two states by where the clock sits between them.
-    /// That trails real time by under a step, so pull the root onto the
-    /// head, fading the correction out toward the tip so a resting tip
-    /// stays exactly where the solver put it.
-    fn render_chain_positions(&self, alpha: f32, anchor: Vec3) -> Vec<Vec3> {
-        let current = self.chain.particles.iter().map(|p| p.position);
-        let mut positions: Vec<Vec3> = if self.prev_positions.len() == self.chain.particles.len() {
-            self.prev_positions
-                .iter()
-                .zip(current)
-                .map(|(prev, now)| prev.lerp(now, alpha))
-                .collect()
-        } else {
-            current.collect()
-        };
-        if let Some(&root) = positions.first() {
-            let shift = anchor - root;
-            let count = positions.len() as f32;
-            for (i, position) in positions.iter_mut().enumerate() {
-                *position += shift * (1.0 - i as f32 / count);
+    fn handle_ai_action(&mut self, action: AiAction) {
+        match action {
+            AiAction::Send(text) => {
+                let snapshot = ai_host::Snapshot::capture(self);
+                let clips = ai_host::clip_names(self);
+                self.ai.start(text, snapshot, clips);
+            }
+            AiAction::Stop => self.ai.stop(),
+            AiAction::Clear => self.ai.clear(),
+            AiAction::Revert => {
+                if let Some(snapshot) = self.ai.take_snapshot() {
+                    snapshot.restore(self);
+                }
             }
         }
-        positions
+    }
+
+    /// The pose the active clip calls for right now, before any fade.
+    fn target_pose(&mut self) -> Vec<JointPose> {
+        let character = match self.ui_state.character {
+            ui::Character::Male => &self.gpu.male,
+            ui::Character::Female => &self.gpu.female,
+        };
+        match self.editor.pose(&character.skeleton, &character.rig) {
+            Some(pose) => pose,
+            None => self.animation.pose(&character.rig),
+        }
+    }
+
+    /// Poses for onion skinning: a few steps before and after now.
+    fn ghost_poses(&self) -> Vec<(i32, Vec<JointPose>)> {
+        let character = self.active_character();
+        let (skeleton, rig) = (&character.skeleton, &character.rig);
+        let (time, duration, looping) = match self.editor.active_clip() {
+            Some(clip) => (self.editor.time, clip.duration, clip.looping),
+            None => {
+                let clip = self.animation.clip;
+                (self.animation.time, clip.duration(), clip.looping())
+            }
+        };
+        let step = (duration * GHOST_SPACING).max(0.03);
+        (-GHOST_STEPS..=GHOST_STEPS)
+            .filter(|offset| *offset != 0)
+            .filter_map(|offset| {
+                let t = time + offset as f32 * step;
+                let t = if looping {
+                    t.rem_euclid(duration)
+                } else if (0.0..=duration).contains(&t) {
+                    t
+                } else {
+                    return None;
+                };
+                let pose = match self.editor.active {
+                    Some(index) => self.editor.pose_of(index, t, skeleton, rig),
+                    None => self.animation.clip.sample(rig, t),
+                };
+                Some((offset, pose))
+            })
+            .collect()
     }
 
     fn redraw(&mut self) {
@@ -195,52 +376,14 @@ impl AppState {
         self.last_frame = now;
         self.smoothed_frame_seconds = self.smoothed_frame_seconds * 0.9 + dt.clamp(0.0, 0.25) * 0.1;
 
-        let stats = ui::Stats {
-            fps: 1.0 / self.smoothed_frame_seconds.max(1e-4),
-            frame_ms: self.smoothed_frame_seconds * 1000.0,
-            joints: self.active_character().skeleton.joints.len(),
-            particles: self.chain.particles.len(),
-            solver_iterations: self.ui_state.solver_iterations,
-        };
-
-        let raw_input = self.egui_state.take_egui_input(self.window.as_ref());
-        let ui_state = &mut self.ui_state;
-        let animation = &mut self.animation;
-        let mut outcome = ui::UiOutcome::default();
-        let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-            outcome = ui::draw_editor_ui(ui, ui_state, animation, stats);
-        });
-        self.egui_state
-            .handle_platform_output(self.window.as_ref(), full_output.platform_output.clone());
-
-        if outcome.rebuild_requested {
-            self.chain.params.stiffness = self.ui_state.stiffness;
-            self.chain.params.damping = self.ui_state.damping;
-            self.chain.params.max_angle = self.ui_state.max_angle_degrees.to_radians();
-            self.chain.params.solver_iterations = self.ui_state.solver_iterations;
-            self.chain.params.substeps = self.ui_state.substeps;
-            self.chain.params.collision_radius = self.ui_state.collision_radius;
-            self.chain = build_chain(&self.ui_state);
-            self.prev_positions.clear();
-        } else {
-            self.chain.params.stiffness = self.ui_state.stiffness;
-            self.chain.params.damping = self.ui_state.damping;
-            self.chain.params.gravity = Vec3::from(self.ui_state.gravity);
-            self.chain.params.external_force = Vec3::from(self.ui_state.wind);
-            self.chain.params.max_angle = self.ui_state.max_angle_degrees.to_radians();
-            self.chain.params.solver_iterations = self.ui_state.solver_iterations;
-            self.chain.params.substeps = self.ui_state.substeps;
-            self.chain.params.collision_radius = self.ui_state.collision_radius;
-        }
-        if outcome.reset_camera_requested {
-            self.camera = Camera::new(
-                Vec3::new(0.0, self.ui_state.body_height * 0.55, 0.0),
-                self.ui_state.body_height * 1.8,
-            );
-        }
-        if let Some((yaw, pitch)) = outcome.camera_preset {
-            self.camera.yaw = yaw;
-            self.camera.pitch = pitch;
+        self.poll_ai();
+        self.poll_mcp();
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed().as_secs_f32() > NOTICE_SECONDS)
+        {
+            self.notice = None;
         }
 
         // Advance on the smoothed frame time, not the raw per-frame delta:
@@ -249,64 +392,142 @@ impl AppState {
         // is a direct function of elapsed time, that noise showed up as
         // visible jitter in every clip.
         self.animation.advance(self.smoothed_frame_seconds);
+        self.editor.advance(self.smoothed_frame_seconds);
 
-        let (model_transform, skinning_matrices, skeleton_lines, hair_anchor_world) = {
-            // Borrowed field by field (not via `active_character`) so the
-            // animation state can be updated while the character is held.
-            let character = match self.ui_state.character {
-                ui::Character::Male => &self.gpu.male,
-                ui::Character::Female => &self.gpu.female,
-            };
-            let raw_height = (character.bounds_max.y - character.bounds_min.y).max(0.001);
-            let body_scale = self.ui_state.body_height / raw_height;
-            // The pose grounds the feet itself (see `pose.rs`), so the model
-            // transform only has to scale the character to the target height.
-            let model_transform = Mat4::from_scale(Vec3::splat(body_scale));
+        // Pick the pose, fading when what drives the character changes.
+        let source = self.editor.active.map_or(Source::Builtin, Source::Custom);
+        let target = self.target_pose();
+        if source != self.source && self.shown_pose.len() == target.len() {
+            self.fade = Some((self.shown_pose.clone(), 0.0));
+        }
+        self.source = source;
+        let pose = match &mut self.fade {
+            Some((from, progress)) => {
+                *progress += self.smoothed_frame_seconds / SOURCE_FADE_SECONDS;
+                let t = progress.min(1.0);
+                let blended = blend_poses(from, &target, t * t * (3.0 - 2.0 * t));
+                if *progress >= 1.0 {
+                    self.fade = None;
+                }
+                blended
+            }
+            None => target,
+        };
+        self.shown_pose = pose.clone();
 
-            let pose = self.animation.pose(&character.rig);
-            let worlds = character.skeleton.world_transforms(&pose);
-            let skinning_matrices = character.skeleton.skinning_matrices_from_worlds(&worlds);
+        let character = match self.ui_state.character {
+            ui::Character::Male => &self.gpu.male,
+            ui::Character::Female => &self.gpu.female,
+        };
+        let figure = character.figure();
+        let model_transform = figure.model_transform(self.ui_state.body_height);
+        let worlds = character.skeleton.world_transforms(&pose);
+        let positions = scene::joint_positions(&worlds, model_transform);
+        let skinning_matrices = character.skeleton.skinning_matrices_from_worlds(&worlds);
 
-            let skeleton_lines = if self.ui_state.show_skeleton {
-                scene::build_skeleton_lines(&character.skeleton, &worlds, model_transform)
-            } else {
-                Vec::new()
-            };
+        self.camera.aspect = self.gpu.viewport_aspect();
+        let view_proj = self.camera.view_projection();
 
-            // "Head" bone's own origin approximates the base of the skull;
-            // nudge up a little toward the top of the head.
-            let head_local = character
-                .skeleton
-                .find_by_prefix("Head")
-                .map(|index| {
-                    worlds[index].transform_point3(Vec3::ZERO)
-                        + Vec3::new(0.0, raw_height * 0.06, 0.0)
-                })
-                .unwrap_or(Vec3::new(0.0, raw_height, 0.0));
-            let hair_anchor_world = model_transform.transform_point3(head_local);
-
-            (
-                model_transform,
-                skinning_matrices,
-                skeleton_lines,
-                hair_anchor_world,
-            )
+        let stats = ui::Stats {
+            fps: 1.0 / self.smoothed_frame_seconds.max(1e-4),
+            frame_ms: self.smoothed_frame_seconds * 1000.0,
+            joints: character.skeleton.joints.len(),
+            vertices: character.vertices.len(),
         };
 
-        let alpha = self.step_physics(dt, hair_anchor_world);
-        let chain_positions = self.render_chain_positions(alpha, hair_anchor_world);
+        let raw_input = self.egui_state.take_egui_input(self.window.as_ref());
+        let mut outcome = ui::UiOutcome::default();
+        let mut context = ui::UiContext {
+            state: &mut self.ui_state,
+            animation: &mut self.animation,
+            editor: &mut self.editor,
+            ai: &mut self.ai,
+            camera: &mut self.camera,
+            viewport: &mut self.viewport,
+            figure,
+            pose: &pose,
+            positions: &positions,
+            view_proj,
+            stats,
+            mcp: ui::McpStatus {
+                enabled: self.mcp_settings.enabled,
+                port: self.mcp_settings.port,
+                url: self.mcp.as_ref().map(McpServer::url),
+                error: self.mcp_error.as_deref(),
+                client: self
+                    .mcp
+                    .as_ref()
+                    .and_then(|server| server.client.lock().ok()?.clone()),
+                calls: &self.mcp_calls,
+            },
+            notice: self.notice.as_ref().map(|(text, _)| text.as_str()),
+            file_action: None,
+        };
+        let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+            outcome = ui::draw_editor_ui(ui, &mut context);
+        });
+        self.egui_state
+            .handle_platform_output(self.window.as_ref(), full_output.platform_output.clone());
 
-        self.gpu.update_camera(self.camera.view_projection());
+        if let Some(rect) = outcome.viewport {
+            let ppp = full_output.pixels_per_point;
+            self.gpu.viewport = Some([
+                rect.left() * ppp,
+                rect.top() * ppp,
+                rect.width() * ppp,
+                rect.height() * ppp,
+            ]);
+        }
+        if outcome.reset_camera_requested {
+            self.camera = default_camera(self.ui_state.body_height);
+        }
+        if let Some(action) = outcome.ai_action.take() {
+            self.handle_ai_action(action);
+        }
+        if let Some(action) = outcome.file.take() {
+            self.handle_file_action(action);
+        }
+        if let Some(action) = outcome.mcp.take() {
+            self.handle_mcp_action(action);
+        }
+        self.editor.autosave();
+
+        // --- overlays ---------------------------------------------------------
+        let character = self.active_character();
+        let skeleton = &character.skeleton;
+        let pairs = scene::bone_pairs(skeleton, &character.rig);
+        let display = self.ui_state.display;
+        let editing = self.editor.active.is_some();
+        let mut lines = Vec::new();
+        if self.ui_state.ghosts {
+            for (offset, ghost) in self.ghost_poses() {
+                let ghost_positions =
+                    scene::joint_positions(&skeleton.world_transforms(&ghost), model_transform);
+                lines.extend(scene::ghost_lines(
+                    &pairs,
+                    &ghost_positions,
+                    offset,
+                    GHOST_STEPS,
+                ));
+            }
+        }
+        if self.ui_state.show_skeleton || matches!(display, DisplayMode::Bones | DisplayMode::XRay)
+        {
+            lines.extend(scene::skeleton_lines(skeleton, &pairs, &positions));
+        }
+        // With joints hidden, the selected and hovered ones still show.
+        let spheres = scene::joint_spheres(
+            skeleton,
+            &positions,
+            self.ui_state.body_height,
+            self.editor.selected_joint,
+            self.viewport.hovered,
+            self.ui_state.show_joints || display == DisplayMode::Bones || editing,
+        );
+
+        self.gpu.update_camera(view_proj);
         self.gpu.update_model_transform(model_transform);
         self.gpu.update_joint_matrices(&skinning_matrices);
-
-        let (instances, mut lines) = scene::build_render_data(
-            &self.chain,
-            &chain_positions,
-            self.ui_state.particle_visual_radius,
-        );
-        // Skeleton overlay shares the line pipeline with the chain segments.
-        lines.extend(skeleton_lines);
 
         let mut frame = match self.gpu.begin_frame() {
             Ok(frame) => frame,
@@ -318,9 +539,19 @@ impl AppState {
             Err(gpu::FrameError::Skip) => return,
         };
 
-        self.gpu.draw_character(&mut frame, self.active_character());
-        self.gpu
-            .draw_scene(&mut frame, &instances, &lines, self.ui_state.show_grid);
+        let style = match display {
+            DisplayMode::Shaded => MeshStyle::Shaded,
+            DisplayMode::Wireframe => MeshStyle::Wireframe,
+            DisplayMode::XRay => MeshStyle::XRay,
+            DisplayMode::Bones => MeshStyle::Hidden,
+        };
+        self.gpu.draw_scene(
+            &mut frame,
+            self.active_character(),
+            style,
+            self.ui_state.show_grid,
+        );
+        self.gpu.draw_overlay(&mut frame, &spheres, &lines);
 
         let paint_jobs = self
             .egui_ctx
@@ -381,13 +612,21 @@ struct App {
 }
 
 impl ApplicationHandler for App {
+    /// MCP calls are answered here too, so a client isn't kept waiting
+    /// while the window is minimised and not redrawing.
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(state) = self.state.as_mut() {
+            state.poll_mcp();
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_some() {
             return;
         }
         let attributes = Window::default_attributes()
-            .with_title("Fascia Viewer")
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0));
+            .with_title("Fascia")
+            .with_inner_size(winit::dpi::LogicalSize::new(1440.0, 880.0));
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
@@ -409,6 +648,8 @@ impl ApplicationHandler for App {
             return;
         }
 
+        // All viewport input (orbit, pan, zoom, picking, the gizmo) goes
+        // through egui; see `viewport.rs`.
         let response = state
             .egui_state
             .on_window_event(state.window.as_ref(), &event);
@@ -417,42 +658,102 @@ impl ApplicationHandler for App {
         }
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                state.editor.save_now();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => state.gpu.resize(size.width, size.height),
             WindowEvent::RedrawRequested => state.redraw(),
-            WindowEvent::MouseInput {
-                state: element_state,
-                button: MouseButton::Left,
-                ..
-            } if !response.consumed => {
-                state.dragging = element_state == ElementState::Pressed;
-                if !state.dragging {
-                    state.last_cursor = None;
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } if !response.consumed => {
-                if state.dragging {
-                    if let Some((last_x, last_y)) = state.last_cursor {
-                        let dx = (position.x - last_x) as f32;
-                        let dy = (position.y - last_y) as f32;
-                        state.camera.orbit(dx * 0.005, -dy * 0.005);
-                    }
-                }
-                state.last_cursor = Some((position.x, position.y));
-            }
-            WindowEvent::MouseWheel { delta, .. } if !response.consumed => {
-                let amount = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * 0.3,
-                    MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) * 0.01,
-                };
-                state.camera.zoom(amount);
-            }
             _ => {}
         }
     }
 }
 
+/// Stops the app this bridge launches from inheriting the bridge's own
+/// stdin/stdout/stderr. On Windows a child inherits every inheritable
+/// handle, and these are the pipes to Claude Desktop: an app holding them
+/// would keep them open after the bridge exits, and Claude would wait on it.
+fn detach_std_handles() {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        extern "system" {
+            fn GetStdHandle(which: u32) -> *mut c_void;
+            fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+        }
+        const HANDLE_FLAG_INHERIT: u32 = 1;
+        // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE: -10, -11, -12.
+        for which in [-10i32, -11, -12] {
+            // SAFETY: plain Win32 calls on this process's own standard
+            // handles; a null or invalid handle just makes them fail.
+            unsafe {
+                let handle = GetStdHandle(which as u32);
+                if !handle.is_null() && handle as isize != -1 {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
+}
+
+/// `fascia-viewer --mcp-stdio`: the process Claude Desktop launches. It
+/// relays MCP over stdin/stdout to the running app, starting the app first
+/// if it isn't open. Nothing else may be written to stdout here.
+fn run_stdio_bridge() {
+    let settings = McpSettings::load();
+    let port = settings.port;
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let mut start_app = || {
+        // With MCP switched off, the app may well be open already; starting
+        // another copy wouldn't help.
+        if !settings.enabled {
+            return false;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        detach_std_handles();
+        let mut command = std::process::Command::new(exe);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // No console window for the app this console program starts.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let launched = command.spawn();
+        if launched.is_err() {
+            return false;
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        false
+    };
+    let stdin = std::io::stdin();
+    if let Err(error) = fascia_ai::mcp::run_stdio_bridge(
+        &url,
+        stdin.lock(),
+        std::io::stdout().lock(),
+        &mut start_app,
+    ) {
+        eprintln!("fascia MCP bridge: {error}");
+    }
+}
+
 fn main() {
+    if std::env::args().any(|arg| arg == bundle::STDIO_FLAG) {
+        run_stdio_bridge();
+        return;
+    }
     env_logger::init();
     let event_loop = EventLoop::new().expect("failed to create event loop");
     event_loop.set_control_flow(ControlFlow::Poll);

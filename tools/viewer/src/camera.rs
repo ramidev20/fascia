@@ -1,8 +1,8 @@
 use glam::{Mat4, Vec3};
 
-/// A simple mouse-orbit camera: drag to orbit around `target`, scroll to
-/// zoom. Deliberately minimal — this viewer only ever needs to look at one
-/// small chain, not navigate a full scene.
+/// An orbit camera around `target`: orbit, pan and zoom (driven from
+/// `viewport.rs`). Deliberately minimal — the editor looks at one
+/// character, not a full scene.
 pub struct Camera {
     pub target: Vec3,
     pub distance: f32,
@@ -36,6 +36,20 @@ impl Camera {
 
     pub fn zoom(&mut self, delta: f32) {
         self.distance = (self.distance - delta).clamp(0.2, 50.0);
+    }
+
+    /// Slides the view sideways/up by a fraction of the view height, so a
+    /// drag pans the same on-screen distance at any zoom.
+    pub fn pan(&mut self, right: f32, up: f32) {
+        let forward = (self.target - self.eye()).normalize_or(Vec3::NEG_Z);
+        let right_axis = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up_axis = right_axis.cross(forward);
+        let span = 2.0 * self.distance * (self.fov_y_radians * 0.5).tan();
+        self.target += (right_axis * right + up_axis * up) * span;
+    }
+
+    pub fn fov_y(&self) -> f32 {
+        self.fov_y_radians
     }
 
     pub fn eye(&self) -> Vec3 {

@@ -1,9 +1,9 @@
 use glam::Vec3;
 
-/// Vertex for the instanced sphere mesh used to draw particles. Only local
+/// Vertex for the instanced sphere mesh used to draw joints. Only local
 /// (unit-sphere) position is needed here — world position, radius, and
 /// color come from per-instance data so one small mesh can draw every
-/// particle in a single instanced draw call.
+/// joint in a single instanced draw call.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SphereVertex {
@@ -60,8 +60,8 @@ impl SphereInstance {
     }
 }
 
-/// Vertex for plain (non-instanced) line geometry: chain segments and the
-/// reference ground grid.
+/// Vertex for plain (non-instanced) line geometry: bones, ghost skeletons
+/// and the reference ground grid.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LineVertex {
@@ -91,8 +91,8 @@ impl LineVertex {
 }
 
 /// Builds a low-poly icosahedron (12 vertices, 20 faces) as the shared
-/// "unit sphere" mesh every particle instance scales and translates. No
-/// subdivision — at the size particles are drawn on screen, a plain
+/// "unit sphere" mesh every joint instance scales and translates. No
+/// subdivision — at the size joints are drawn on screen, a plain
 /// icosahedron reads fine and keeps vertex/index counts trivial.
 pub fn icosphere() -> (Vec<SphereVertex>, Vec<u16>) {
     let t = (1.0 + 5f32.sqrt()) / 2.0;

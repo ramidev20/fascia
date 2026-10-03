@@ -54,3 +54,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let color = base_color * (ambient + diffuse);
     return vec4<f32>(color, 1.0);
 }
+
+// Wireframe: the skinned mesh's edges, drawn as lines in flat blue.
+@fragment
+fn fs_wire(in: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.42, 0.68, 0.95, 1.0);
+}
+
+// X-ray: the shaded mesh made see-through (drawn without writing depth), so
+// the skeleton and joints inside stay visible.
+@fragment
+fn fs_xray(in: VertexOutput) -> @location(0) vec4<f32> {
+    let light_dir = normalize(vec3<f32>(0.4, 0.8, 0.5));
+    let shade = 0.45 + max(dot(in.world_normal, light_dir), 0.0) * 0.55;
+    return vec4<f32>(vec3<f32>(0.62, 0.72, 0.85) * shade, 0.22);
+}

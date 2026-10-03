@@ -1,4 +1,4 @@
-use crate::action::{action_frame, Action};
+﻿use crate::action::{action_frame, Action};
 use crate::pose::{gait_frame, smoothstep, Frame, Gait};
 use crate::rig::Rig;
 use crate::skeleton::JointPose;
@@ -47,7 +47,7 @@ impl AnimationClip {
 
     pub fn icon(self) -> &'static str {
         match self {
-            AnimationClip::Idle => "🧍",
+            AnimationClip::Idle => "•",
             AnimationClip::Walk => "🚶",
             AnimationClip::Run => "🏃",
             AnimationClip::Sprint => "💨",
@@ -56,6 +56,32 @@ impl AnimationClip {
             AnimationClip::Fall => "⬇",
             AnimationClip::Pushed => "💥",
         }
+    }
+
+    /// What the clip looks like, for the AI assistant's `list_animations`.
+    pub fn description(self) -> &'static str {
+        match self {
+            AnimationClip::Idle => "Standing in place, breathing.",
+            AnimationClip::Walk => "Heel-to-toe walk.",
+            AnimationClip::Run => "Jog with a flight phase between steps.",
+            AnimationClip::Sprint => {
+                "Chase-speed run: quick steps, high knees, heels kicked up, pumping arms."
+            }
+            AnimationClip::CrouchWalk => "Sneaking on deeply bent knees, hunched, hands up in front.",
+            AnimationClip::Jump => {
+                "Jump in place: dip and arm swing back, drive up, flight, toes-first landing that sinks to absorb it."
+            }
+            AnimationClip::Fall => "Falling through the air: legs pedalling, arms wheeling, looking down.",
+            AnimationClip::Pushed => {
+                "Shoved in the chest: stumbles back two steps, sits down hard, ends propped on its hands."
+            }
+        }
+    }
+
+    /// Whether the clip is a generated gait (a cycle with a stride) rather
+    /// than a hand-keyed action.
+    pub fn is_gait(self) -> bool {
+        Gait::for_clip(self).is_some()
     }
 
     /// Clip length in seconds at `speed = 1.0`: one loop, or the whole of a
@@ -88,6 +114,12 @@ impl AnimationClip {
             }
             (None, None) => unreachable!("{self:?} is neither a gait nor an action"),
         }
+    }
+
+    /// The clip's resolved joint pose at `time` seconds in, with no fade:
+    /// for ghosts and for copying a built-in pose into a custom clip.
+    pub fn sample(self, rig: &Rig, time: f32) -> Vec<JointPose> {
+        self.frame(rig, time).resolve(rig)
     }
 }
 

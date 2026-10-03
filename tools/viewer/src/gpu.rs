@@ -27,19 +27,45 @@ pub struct CharacterGpu {
     /// Resolved bones, limb measurements and anatomical axes for this
     /// character, measured once from its bind pose (see `rig.rs`).
     pub rig: Rig,
-    /// Bind-pose bounding box, used to place fascia chain anchors and to
-    /// normalize the character to a target height without hardcoding
-    /// coordinates for these specific assets.
+    /// Bind-pose bounding box, used to normalize the character to a target
+    /// height without hardcoding coordinates for these specific assets.
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    /// The bind-pose mesh, kept on the CPU for exporting.
+    pub vertices: Vec<SkinnedVertex>,
+    pub indices: Vec<u32>,
+    /// Each unique triangle edge once, as a line list, for wireframe.
+    edge_buffer: wgpu::Buffer,
+    edge_count: u32,
+}
+
+/// How the character's mesh is drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MeshStyle {
+    Shaded,
+    Wireframe,
+    XRay,
+    Hidden,
+}
+
+impl CharacterGpu {
+    pub fn figure(&self) -> crate::scene::Figure<'_> {
+        crate::scene::Figure {
+            skeleton: &self.skeleton,
+            rig: &self.rig,
+            bounds_min: self.bounds_min,
+            bounds_max: self.bounds_max,
+        }
+    }
 }
 
 /// Owns every wgpu resource the viewer needs: the surface/device/queue, the
-/// render pipelines (skinned characters, instanced spheres for particles,
-/// plain lines for bones + the reference grid), and the uniforms they share.
+/// render pipelines (the skinned character shaded, as wireframe and as
+/// x-ray; instanced spheres for joints; plain lines for bones and the
+/// reference grid), and the uniforms they share.
 pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -51,6 +77,8 @@ pub struct GpuContext {
     camera_bind_group: wgpu::BindGroup,
 
     skinned_pipeline: wgpu::RenderPipeline,
+    wire_pipeline: wgpu::RenderPipeline,
+    xray_pipeline: wgpu::RenderPipeline,
     model_buffer: wgpu::Buffer,
     model_bind_group: wgpu::BindGroup,
     joint_buffer: wgpu::Buffer,
@@ -67,6 +95,10 @@ pub struct GpuContext {
     line_pipeline: wgpu::RenderPipeline,
     ground_vertex_buffer: wgpu::Buffer,
     ground_vertex_count: u32,
+
+    /// Where the 3D view goes, in physical pixels (x, y, width, height):
+    /// the space the UI panels leave free. `None` uses the whole window.
+    pub viewport: Option<[f32; 4]>,
 }
 
 /// A frame in progress: the surface texture to present, the view every
@@ -226,13 +258,21 @@ impl GpuContext {
             }],
         });
 
-        let skinned_pipeline = create_skinned_pipeline(
-            &device,
+        let skinned_layouts = [
             &camera_bind_group_layout,
             &model_bind_group_layout,
             &joint_bind_group_layout,
+        ];
+        let skinned_pipeline =
+            create_skinned_pipeline(&device, &skinned_layouts, config.format, MeshStyle::Shaded);
+        let wire_pipeline = create_skinned_pipeline(
+            &device,
+            &skinned_layouts,
             config.format,
+            MeshStyle::Wireframe,
         );
+        let xray_pipeline =
+            create_skinned_pipeline(&device, &skinned_layouts, config.format, MeshStyle::XRay);
 
         let (document, buffers, _images) =
             gltf::import_slice(RIGGED_FIGURES_BYTES).expect("failed to parse rigged figures glTF");
@@ -274,6 +314,8 @@ impl GpuContext {
             camera_buffer,
             camera_bind_group,
             skinned_pipeline,
+            wire_pipeline,
+            xray_pipeline,
             model_buffer,
             model_bind_group,
             joint_buffer,
@@ -287,6 +329,28 @@ impl GpuContext {
             line_pipeline,
             ground_vertex_buffer,
             ground_vertex_count,
+            viewport: None,
+        }
+    }
+
+    /// Width over height of the 3D view.
+    pub fn viewport_aspect(&self) -> f32 {
+        match self.viewport {
+            Some([_, _, w, h]) => w / h.max(1.0),
+            None => self.config.width as f32 / self.config.height.max(1) as f32,
+        }
+    }
+
+    fn set_viewport(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let (width, height) = (self.config.width as f32, self.config.height as f32);
+        if let Some([x, y, w, h]) = self.viewport {
+            // Clamp into the surface: a stale rect after a resize would be
+            // a validation error.
+            let x = x.clamp(0.0, width - 1.0);
+            let y = y.clamp(0.0, height - 1.0);
+            let w = w.min(width - x).max(1.0);
+            let h = h.min(height - y).max(1.0);
+            pass.set_viewport(x, y, w, h, 0.0, 1.0);
         }
     }
 
@@ -357,16 +421,20 @@ impl GpuContext {
         })
     }
 
-    /// Clears the frame and draws `character` (its skinning matrices and
-    /// model transform must already be uploaded via `update_joint_matrices`
-    /// / `update_model_transform` this frame). Run before `draw_scene` so
-    /// the ground grid and chain overlay depth-test correctly against it;
-    /// `draw_scene` then loads (rather than clears) this pass's output.
-    pub fn draw_character(&self, frame: &mut Frame, character: &CharacterGpu) {
+    /// Clears the frame, then draws the ground grid and `character` in
+    /// `style` (its skinning matrices and model transform must already be
+    /// uploaded this frame).
+    pub fn draw_scene(
+        &self,
+        frame: &mut Frame,
+        character: &CharacterGpu,
+        style: MeshStyle,
+        show_grid: bool,
+    ) {
         let mut pass = frame
             .encoder
             .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("character pass"),
+                label: Some("scene pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &frame.view,
                     depth_slice: None,
@@ -393,46 +461,53 @@ impl GpuContext {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+        self.set_viewport(&mut pass);
 
-        pass.set_pipeline(&self.skinned_pipeline);
+        // Grid first, so an x-ray mesh (which writes no depth) blends over it.
+        if show_grid {
+            pass.set_pipeline(&self.line_pipeline);
+            pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.ground_vertex_buffer.slice(..));
+            pass.draw(0..self.ground_vertex_count, 0..1);
+        }
+
+        let pipeline = match style {
+            MeshStyle::Hidden => return,
+            MeshStyle::Shaded => &self.skinned_pipeline,
+            MeshStyle::Wireframe => &self.wire_pipeline,
+            MeshStyle::XRay => &self.xray_pipeline,
+        };
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.camera_bind_group, &[]);
         pass.set_bind_group(1, &self.model_bind_group, &[]);
         pass.set_bind_group(2, &self.joint_bind_group, &[]);
         pass.set_vertex_buffer(0, character.vertex_buffer.slice(..));
-        pass.set_index_buffer(character.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..character.index_count, 0, 0..1);
+        if style == MeshStyle::Wireframe {
+            pass.set_index_buffer(character.edge_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..character.edge_count, 0, 0..1);
+        } else {
+            pass.set_index_buffer(character.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..character.index_count, 0, 0..1);
+        }
     }
 
-    /// Draws the ground grid, every chain segment, and every particle into
-    /// one render pass. Segment/particle buffers are small (a handful of
-    /// vertices for a hair/tail chain), so they're just rebuilt fresh each
-    /// frame rather than tracked as growable persistent buffers.
-    pub fn draw_scene(
+    /// Draws `lines` (bones, ghosts) and `spheres` (joints) on top of the
+    /// scene: depth is cleared first, so they're never hidden inside the
+    /// mesh but still sort correctly among themselves. Buffers are small
+    /// (one entry per joint), so they're rebuilt each frame.
+    pub fn draw_overlay(
         &self,
         frame: &mut Frame,
-        sphere_instances: &[SphereInstance],
-        line_vertices: &[LineVertex],
-        show_grid: bool,
+        spheres: &[SphereInstance],
+        lines: &[LineVertex],
     ) {
-        let instance_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("sphere instances"),
-                contents: bytemuck::cast_slice(sphere_instances),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-        let segment_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("chain segments"),
-                contents: bytemuck::cast_slice(line_vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-
+        if spheres.is_empty() && lines.is_empty() {
+            return;
+        }
         let mut pass = frame
             .encoder
             .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scene pass"),
+                label: Some("overlay pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &frame.view,
                     depth_slice: None,
@@ -445,7 +520,7 @@ impl GpuContext {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -454,19 +529,29 @@ impl GpuContext {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+        self.set_viewport(&mut pass);
 
-        pass.set_pipeline(&self.line_pipeline);
-        pass.set_bind_group(0, &self.camera_bind_group, &[]);
-        if show_grid {
-            pass.set_vertex_buffer(0, self.ground_vertex_buffer.slice(..));
-            pass.draw(0..self.ground_vertex_count, 0..1);
+        if !lines.is_empty() {
+            let line_buffer = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("overlay lines"),
+                    contents: bytemuck::cast_slice(lines),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+            pass.set_pipeline(&self.line_pipeline);
+            pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            pass.set_vertex_buffer(0, line_buffer.slice(..));
+            pass.draw(0..lines.len() as u32, 0..1);
         }
-        if !line_vertices.is_empty() {
-            pass.set_vertex_buffer(0, segment_buffer.slice(..));
-            pass.draw(0..line_vertices.len() as u32, 0..1);
-        }
-
-        if !sphere_instances.is_empty() {
+        if !spheres.is_empty() {
+            let instance_buffer =
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("joint spheres"),
+                        contents: bytemuck::cast_slice(spheres),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
             pass.set_pipeline(&self.sphere_pipeline);
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
             pass.set_vertex_buffer(0, self.sphere_vertex_buffer.slice(..));
@@ -475,11 +560,7 @@ impl GpuContext {
                 self.sphere_index_buffer.slice(..),
                 wgpu::IndexFormat::Uint16,
             );
-            pass.draw_indexed(
-                0..self.sphere_index_count,
-                0,
-                0..sphere_instances.len() as u32,
-            );
+            pass.draw_indexed(0..self.sphere_index_count, 0, 0..spheres.len() as u32);
         }
     }
 
@@ -525,6 +606,13 @@ fn upload_character(
         usage: wgpu::BufferUsages::INDEX,
     });
 
+    let edges = unique_edges(&character.indices);
+    let edge_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("character edges"),
+        contents: bytemuck::cast_slice(&edges),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+
     let rig = Rig::bind(&character.skeleton, bounds_min.y);
 
     CharacterGpu {
@@ -535,7 +623,26 @@ fn upload_character(
         vertex_buffer,
         index_buffer,
         index_count: character.indices.len() as u32,
+        vertices: character.vertices,
+        indices: character.indices,
+        edge_buffer,
+        edge_count: edges.len() as u32,
     }
+}
+
+/// Every edge of a triangle list once, as line-list indices.
+fn unique_edges(triangles: &[u32]) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::new();
+    let mut edges = Vec::new();
+    for triangle in triangles.as_chunks::<3>().0 {
+        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+            let (a, b) = (triangle[a], triangle[b]);
+            if seen.insert((a.min(b), a.max(b))) {
+                edges.extend([a, b]);
+            }
+        }
+    }
+    edges
 }
 
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
@@ -663,10 +770,9 @@ fn create_line_pipeline(
 
 fn create_skinned_pipeline(
     device: &wgpu::Device,
-    camera_bind_group_layout: &wgpu::BindGroupLayout,
-    model_bind_group_layout: &wgpu::BindGroupLayout,
-    joint_bind_group_layout: &wgpu::BindGroupLayout,
+    bind_group_layouts: &[&wgpu::BindGroupLayout; 3],
     format: wgpu::TextureFormat,
+    style: MeshStyle,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("skinned shader"),
@@ -675,13 +781,30 @@ fn create_skinned_pipeline(
 
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("skinned pipeline layout"),
-        bind_group_layouts: &[
-            Some(camera_bind_group_layout),
-            Some(model_bind_group_layout),
-            Some(joint_bind_group_layout),
-        ],
+        bind_group_layouts: &bind_group_layouts.map(Some),
         immediate_size: 0,
     });
+
+    let (fragment, topology, blend, depth_write) = match style {
+        MeshStyle::Wireframe => (
+            "fs_wire",
+            wgpu::PrimitiveTopology::LineList,
+            wgpu::BlendState::REPLACE,
+            true,
+        ),
+        MeshStyle::XRay => (
+            "fs_xray",
+            wgpu::PrimitiveTopology::TriangleList,
+            wgpu::BlendState::ALPHA_BLENDING,
+            false,
+        ),
+        MeshStyle::Shaded | MeshStyle::Hidden => (
+            "fs_main",
+            wgpu::PrimitiveTopology::TriangleList,
+            wgpu::BlendState::REPLACE,
+            true,
+        ),
+    };
 
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("skinned pipeline"),
@@ -694,28 +817,30 @@ fn create_skinned_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some("fs_main"),
+            entry_point: Some(fragment),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
         primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
+            topology,
             // Cull backfaces: without this, the far side of these thin
             // low-poly limbs renders on top of the near side and z-fights,
             // which showed up as blotchy shading patches across the body.
             // glTF guarantees counter-clockwise winding, and the skinning
             // matrices carry no mirroring, so back-face culling is correct.
+            // (Lines have no faces to cull.)
             front_face: wgpu::FrontFace::Ccw,
-            cull_mode: Some(wgpu::Face::Back),
+            cull_mode: (topology == wgpu::PrimitiveTopology::TriangleList)
+                .then_some(wgpu::Face::Back),
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
+            depth_write_enabled: Some(depth_write),
             depth_compare: Some(wgpu::CompareFunction::Less),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),

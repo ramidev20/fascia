@@ -1,169 +1,240 @@
 # Fascia
 
-Fascia is an open-source rigging + secondary-motion simulation engine for
-game developers. It gives a character rig physics-driven secondary motion
-(hair, tails, capes, chains, jiggle) without hand-keying every frame — an
-alternative to paid, engine-locked plugins like Dynamic Bone or Magica Cloth.
+Fascia is an open-source character animation tool with an AI-native
+workflow. Load a rigged character, play procedural clips, pose joints and
+set keys to make your own, and inspect everything as shaded mesh,
+wireframe, x-ray or bare skeleton — or describe the motion and let an
+assistant (any model you like) operate the editor for you.
 
-The simulation core models everything as **particles connected by
-constraints**, solved with Verlet integration + Position-Based Dynamics
-(PBD). That's deliberately generic: a 1D chain of particles gives you
-hair/tail/cape jiggle (this milestone), and the same constraint solver
-generalizes to a 2D particle grid for full cloth (planned, see
-[Roadmap](#roadmap)) without a rewrite.
+It's a native app built on `winit` + `wgpu` + `egui` directly, with no game
+engine underneath.
 
-## Status: v1 (in progress)
+```sh
+cargo run -p fascia-viewer --release
+```
 
-- [x] Particle + Verlet integrator (`core/src/particle.rs`, `core/src/integrator.rs`)
-- [x] PBD distance constraint + angular (stiffness/max-angle) constraint (`core/src/constraints.rs`)
-- [x] Sphere / capsule / infinite-plane colliders (`core/src/colliders.rs`)
-- [x] Chain abstraction tying integration + constraints + collision together, with per-chain tunables (`core/src/chain.rs`)
-- [x] Unit tests: no-stretch, no-explode, settles under gravity, recovers rest pose, deterministic given fixed timestep
-- [x] Godot 4.x GDExtension binding skeleton (`bindings/godot`)
-- [x] Demo Godot project with a jiggling chain (`examples/godot-demo`)
-- [x] Standalone native viewer for previewing chains without a game engine (`tools/viewer`)
+## Status
+
+- [x] Real skeletal skinning of two rigged characters (60 joints each)
+- [x] Procedural, IK-driven built-in clips with feet that plant without sliding
+- [x] Custom keyframed clips: pose joints with a rotation gizmo or the inspector, keys interpolate smoothly, clips save to disk
+- [x] Display modes: shaded, wireframe, x-ray, bones only; joint points, skeleton lines, ghost poses (onion skinning)
+- [x] AI assistant that operates the editor through a typed, model-agnostic tool API (`ai/`)
+- [x] Sign in with OpenRouter, or bring an API key, or run a local model
+- [x] Import and export: `.fanim` (Fascia's own), glTF `.glb` (Unity, Unreal, Godot, Blender, web), BVH
+- [x] Claude integration over MCP: Claude Desktop (one-click extension) and Claude Code
+- [ ] IK targets for custom clips
+- [ ] Importing animation made for other skeletons (retargeting)
 
 ## Repo structure
 
 ```
 fascia/
-├── core/                  # Engine-agnostic Rust crate: particles, constraints, integrator
-├── bindings/
-│   └── godot/             # GDExtension binding (godot-rust / gdext)
-├── examples/
-│   └── godot-demo/        # Godot project with a demo rig + jiggle scene
+├── ai/                    # Model-agnostic AI layer: tool API, providers, sign-in, agent loop
 ├── tools/
-│   └── viewer/            # Standalone native preview app (winit + wgpu + egui), no engine required
+│   └── viewer/            # The app: viewer + keyframe editor (winit + wgpu + egui)
 ├── docs/
 │   └── architecture.md
 └── LICENSE                # MIT
 ```
 
-## Building the core
+## The editor
 
-The simulation core is a plain Rust crate with no engine dependency:
+The default scene is a rigged humanoid — pick Male or Female — from
+[`tools/viewer/assets`](tools/viewer/assets/ATTRIBUTION.md). The source rig
+ships with no baked animation, so every clip is posed by Fascia itself.
 
-```sh
-cargo test -p fascia-core
-```
-
-## Building the Godot binding
-
-Requires a Godot 4.2+ project to load the resulting GDExtension.
-
-```sh
-cargo build -p fascia-godot
-```
-
-Copy (or symlink) the resulting library from `target/debug/` into
-`examples/godot-demo/bin/` matching the platform-specific filename declared
-in `examples/godot-demo/fascia.gdextension` (e.g. `fascia_godot.dll` on
-Windows), then open `examples/godot-demo/` in Godot. The `FasciaChain` node
-in `demo.tscn` exposes stiffness, damping, gravity, wind, max angle, and
-solver iterations directly in the inspector.
-
-## Running the standalone viewer
-
-No Godot (or any engine) required — this is a small native app for
-previewing and tuning chain behavior directly:
-
-```sh
-cargo run -p fascia-viewer
-```
-
-The default scene is a rigged humanoid — pick Male or Female — with a hair
-chain jiggling from its head, animated by clips generated procedurally (see
-[`tools/viewer/assets/ATTRIBUTION.md`](tools/viewer/assets/ATTRIBUTION.md):
-the source rig ships with a real 60-joint skeleton per character but no
-baked animation, so the viewer poses the actual bones itself — real skeletal
-skinning, not a rigid-body stand-in).
+**Built-in clips** are generated procedurally:
 
 | Clip | Kind | What it shows |
 | --- | --- | --- |
 | Idle | gait | Standing, breathing |
 | Walk | gait | Heel-to-toe walk |
 | Run | gait | Jog with a flight phase |
-| Sprint | gait | Chase-speed run: quicker steps, high knees, heels kicked up, pumping arms held near a right angle |
+| Sprint | gait | Chase-speed run: quicker steps, high knees, heels kicked up, pumping arms |
 | Crouch Walk | gait | Sneak on deeply bent knees, hunched, hands up in front |
-| Jump | action, loops | Dip and arm swing back, drive up onto the toes, flight, toes-first landing that sinks to absorb it |
-| Fall | action, loops | In the air: legs pedalling, arms up and wheeling, looking down for the ground |
-| Pushed | action, once | Shoved in the chest: stumbles back two steps, sits down hard, ends propped on its hands |
+| Jump | action, loops | Dip and arm swing back, drive up, flight, toes-first landing that sinks to absorb it |
+| Fall | action, loops | In the air: legs pedalling, arms wheeling, looking down for the ground |
+| Pushed | action, once | Shoved in the chest: stumbles back, sits down hard, ends propped on its hands |
 
-The gaits are **IK-driven**: each foot follows a ground-anchored trajectory
-and the hip and knee are solved analytically from it, so feet plant on the
-floor without sliding or floating and knees always bend the right way. Hip
-height falls out of leg geometry rather than a hand-tuned sine wave, which
-is what produces a walk's natural rise and fall. The actions are keyframed
-by hand onto the same controls and resolved by the same IK, so their feet
-plant the same way. A braced hand is pinned flat on the floor by its own
-small arm solve, so it lands right on either character. Switching clips
-fades from whatever is on screen rather than cutting; a one-shot holds its
-last pose until you pick it again. See [`docs/architecture.md`](docs/architecture.md)
-for the details.
+The gaits are IK-driven: each foot follows a ground-anchored trajectory and
+the hip and knee are solved from it, so feet plant without sliding and
+knees always bend the right way. Switching clips fades from whatever is on
+screen rather than cutting.
 
-The editor-style chrome:
+**Custom clips** are yours to pose. Start one from the pose on screen (any
+frame of any clip) or from rest — *Clips → + From current pose*, or *New
+clip from this pose* in the joint inspector — then:
 
-- **Menu bar** — File, View (grid / floor / skeleton / statistics toggles,
-  reset camera), Character, Help.
-- **Toolbar** — animation transport, Male/Female, camera view presets
-  (Front/Side/Top/Persp), and Grid / Floor / Bones overlay toggles.
-- **Bottom timeline** — clip tabs, Play/Pause/Stop, speed, and a scrubbable
-  time bar.
-- **Hierarchy → Inspector** (left dock) — select Body (character + height),
-  Hair Chain (shape/dynamics/forces/collision), or Scene (chain physics
-  pause, grid) to edit just that item's properties, Unity/Godot-style.
-- **Statistics** (right dock) — frame time, FPS, joint and particle counts.
-- **Bones overlay** — draws the posed skeleton over the mesh. This is the
-  animation equivalent of a debugger: it separates "the limb is bending
-  wrong" from "the skin weights are wrong".
+- **Select a joint** by clicking it in the viewport or in the *Skeleton*
+  tree (joints are coloured by side: left blue, right red).
+- **Turn it** by dragging one of the gizmo's three rings (X red, Y green,
+  Z blue), or by typing angles in the inspector. Its whole subtree follows
+  rigidly, and the feet stay attached to the legs. The pelvis can also be
+  offset, to crouch or jump.
+- **Keys** are made at the playhead whenever you pose. Drag the gold
+  diamonds on the timeline to retime them; `K` adds one, `Del` removes one,
+  and `Left`/`Right` jump between them. Clips loop or play once, and ease
+  smoothly or linearly between keys.
 
-A hand-authored keyframe editor (so you can pose and save your own clips,
-not just play the built-in procedural ones) is planned next.
+Clips are saved automatically as JSON in your settings folder
+(`%APPDATA%\Fascia\clips` on Windows, `~/Library/Application
+Support/Fascia/clips` on macOS, `~/.config/fascia/clips` elsewhere).
 
-Drag to orbit the camera, scroll to zoom. It's built on `winit` + `wgpu` +
-`egui` directly (not a game engine) so it stays lightweight and gives full
-control over rendering as the tool grows — see
-[`docs/architecture.md`](docs/architecture.md) for why.
+**Seeing the motion:**
 
-## How the simulation works
+| | |
+| --- | --- |
+| Shaded / Wire / X-ray / Bones (`1`–`4`) | How the mesh is drawn; x-ray shows the skeleton through a see-through body |
+| Joints (`J`) | Joint points, sized down for fingers |
+| Bones (`B`) | The skeleton as lines |
+| Ghosts (`G`) | Faded poses just before (blue) and after (green) now — onion skinning |
 
-1. **Verlet integration** advances each free particle's position from its
-   implicit velocity (current minus previous position) plus acceleration
-   from gravity and external forces (wind), with damping to bleed off
-   energy over time.
-2. **XPBD constraint solving** runs a handful of iterations per substep over:
-   - **Distance constraints** — keep adjacent particles a fixed distance
-     apart, so the chain doesn't stretch or collapse. Springiness is given
-     as a physical *compliance* (the inverse of stiffness) regularised by
-     `compliance / dt²`, so a link's real stiffness doesn't drift with the
-     solver iteration count or the frame rate the way classic PBD's 0..1
-     stiffness does.
-   - **Angular constraints** — pull each particle back toward its
-     animated rest-pose direction relative to its parent, clamped to a
-     max bend angle. This is what gives a chain "stiffness" instead of
-     behaving like a limp rope.
-3. **Collision resolution** pushes particles back outside sphere, capsule,
-   and infinite-plane colliders.
+Drag to orbit, right-drag to pan, scroll to zoom, double-click a joint (or
+press `F`) to centre on it. *Help* lists every shortcut.
 
-Each frame is split into `substeps`, which converges faster than adding
-solver iterations at the same cost and keeps a fast-moving anchor from
-stretching the chain. Damping is specified per 60 Hz frame but applied as an
-exponential decay over the real timestep, so the settling behaviour is
-identical at any frame rate or substep count.
+## Import and export
 
-The root particle of a chain is pinned and driven every frame from the
-animated skeleton bone it's attached to; every other particle is free and
-settles under the forces and constraints above.
+*File → Import animation / Export current clip*, the buttons at the top of
+the *Clips* tab, or ask the assistant. Any clip can be exported, built-in
+or custom; exports go to `Documents/Fascia` by default (or
+`FASCIA_EXPORT_DIR`).
 
-See [`docs/architecture.md`](docs/architecture.md) for more detail.
+| Format | What's in it | Use it in |
+| --- | --- | --- |
+| **`.fanim`** | Fascia's own: the clip as authored, keys and easing intact (JSON, `"format": "fascia-anim/1"`) | Fascia — sharing clips, backups. Round-trips exactly. |
+| **glTF 2.0 `.glb`** | The character (mesh, skin, 60-joint skeleton) with the clip baked to 30 fps joint curves | **Unity** (glTFast), **Unreal** (built-in glTF import), **Godot**, **Blender**, three.js / the web |
+| **BVH `.bvh`** | Skeleton and motion only, in centimetres, the classic motion-capture format | Blender (*File → Import → Motion Capture*), MotionBuilder, Maya, Cascadeur |
+
+**Why not `.anim`?** Unity already uses `.anim` for its own animation
+clips: it would try to read a Fascia file dropped into a Unity project as
+one of its own and fail. Fascia's format is `.fanim` so the two never
+collide.
+
+**Getting an animation into Unity.** There's no single universal animation
+file; the two that matter are FBX (Autodesk's proprietary format, Unity's
+traditional route) and glTF (the open Khronos standard). Fascia exports
+glTF:
+
+1. In Unity, *Window → Package Manager → + → Add package by name*:
+   `com.unity.cloud.gltfast` (Unity's official glTF importer).
+2. Drop the `.glb` into `Assets`.
+3. In its import settings set **Animation Method → Mecanim**, apply, and use
+   the clip with an Animator like any other (Legacy works too).
+
+Need FBX for another pipeline? Open the `.glb` in Blender and export FBX.
+
+**Importing** reads `.fanim` files and glTF animations whose skeleton uses
+Fascia's joint names, such as files Fascia exported. The baked 30 fps
+curves are reduced back to editable keys: a clip made in Fascia comes back
+as the keys it was made with. Animation for other rigs (Mixamo and the like)
+needs retargeting, which is on the roadmap; Fascia says so rather than
+importing it wrong.
+
+## Claude (MCP)
+
+Fascia speaks [MCP](https://modelcontextprotocol.io), so Claude can operate
+it directly — the same way Blender's MCP integration works, without needing
+Python, `uv` or an add-on. Claude gets the same tools as the built-in
+assistant: create and pose clips, change the view, export for Unity.
+
+```
+Claude Desktop ──stdio──► fascia-viewer --mcp-stdio ──HTTP──► Fascia (the app)
+Claude Code    ─────────────── HTTP ──────────────────────────►
+```
+
+**Claude Desktop.** In Fascia, open the **MCP** menu and click **Create
+extension (.mcpb)**. It saves `Fascia.mcpb` to `Documents/Fascia`;
+double-click it and choose *Install* in Claude Desktop. From then on, ask
+Claude in any chat — *"open Fascia and make him wave"* — and it starts
+Fascia if it isn't open. Prefer configuring by hand? **Copy config entry**
+copies the `mcpServers` block for `claude_desktop_config.json` (*Claude →
+Settings → Developer → Edit Config*):
+
+```json
+{
+  "mcpServers": {
+    "fascia": { "command": "C:\path\to\fascia-viewer.exe", "args": ["--mcp-stdio"] }
+  }
+}
+```
+
+**Claude Code.** Register it once:
+
+```sh
+claude mcp add --transport http --scope user fascia http://127.0.0.1:7341/mcp
+```
+
+Then, with Fascia open, ask something like *"make a jumping jack loop in
+Fascia and export it as glb"* and watch it happen in the window.
+
+The **MCP** menu shows the server's address, which client connected and its
+recent calls, and can turn the server off or change its port
+(`FASCIA_MCP_PORT` overrides it for a session). Fascia never edits Claude's
+own configuration; the buttons only create files and copy text for you.
+claude.ai in the browser can't reach an app on your computer (its
+connectors need a public HTTPS server), so use Claude Desktop or Claude Code.
+
+The server listens on `127.0.0.1` only and rejects requests from web pages
+(it checks the `Origin` header), and tool-written exports only ever land in
+the export folder.
+
+## AI assistant
+
+The right dock holds an assistant you describe motion to — *"make a
+2-second clip of him waving with his right hand"*, *"show the skeleton in
+x-ray from the side"*, *"turn on ghosts and play the run slowly"* — and it
+does it by operating Fascia, not by generating code:
+
+```
+you ──► model (any provider) ──► tool calls ──► fascia-ai: parse + range-check
+              ▲                                          │
+              └────────── JSON results ◄── editor applies the command
+```
+
+The model gets a fixed set of typed tools (`ai/src/tools.rs`):
+
+| Tool | Does |
+| --- | --- |
+| `inspect_scene` / `list_animations` / `list_joints` | Read the state, the clip catalogue, and the poseable joints with their positions |
+| `play_animation` / `set_playback` | Switch clips (built-in or custom), pause, scrub, change speed |
+| `create_clip` | Start a custom clip from rest, the current pose, or any clip's pose |
+| `set_keyframe` / `delete_keyframe` | Set a key at a time: start from any clip's pose, turn joints by world-axis degrees, offset the pelvis |
+| `inspect_clip` | Read back a clip's keys and which joints each one turns |
+| `set_view` / `select_joint` / `set_character` | Display mode, overlays, ghosts, camera; highlight a joint; character and height |
+| `export_clip` / `import_animation` | Export any clip as `.glb`, `.bvh` or `.fanim`; import a `.fanim` or Fascia glTF file |
+
+Every argument is validated and clamped to the editor's own limits, unknown
+joints or clips are refused with the list of valid ones, and keys are posed
+with the same code as the gizmo. **Revert** undoes everything the last
+request changed, clips on disk included.
+
+**Connecting a model.** The quickest way is **Sign in with OpenRouter**:
+one account for GPT, Gemini, Claude, Llama, Qwen and more, some of them
+free. The browser opens, you approve Fascia, and the key comes back
+automatically (you can limit or revoke it on openrouter.ai). Or pick a
+provider in the panel — OpenAI, Anthropic, Google Gemini, OpenRouter,
+Ollama, LM Studio, or any OpenAI-compatible server — and the **model
+picker** lists what that provider actually offers, tool-capable models
+first. Keys can come from `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`GEMINI_API_KEY` or `OPENROUTER_API_KEY`; local runners need none. The
+setup is remembered between sessions; a typed key only if you tick
+*Remember*. `FASCIA_AI_PROVIDER` (plus optional `FASCIA_AI_MODEL` and
+`FASCIA_AI_BASE_URL`) overrides it for a session.
+
+Seven providers, two wire protocols: everything except Anthropic speaks
+OpenAI-style chat completions. `fascia-ai` has no dependency on the editor —
+a `Host` trait is all a front end implements — which is how the same tools
+back both this assistant and the MCP server.
 
 ## Roadmap
 
-- **v2** — generalize the 1D chain solver to a 2D particle grid + add
-  self-collision → real-time cloth.
-- **v3** — Unity and/or Unreal bindings using the same `core` crate.
-- **v4** — authoring tools (visual constraint editor, presets for
-  hair/tail/cape/cloth).
+- IK targets in custom clips (pin a hand or foot; the limb follows)
+- Retargeting: import animation made for other skeletons (Mixamo, mocap BVH)
+- More characters and props in the scene
+
+See [`docs/architecture.md`](docs/architecture.md) for how it all fits
+together.
 
 ## Contributing
 
