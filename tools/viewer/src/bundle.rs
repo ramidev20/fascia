@@ -5,7 +5,12 @@
 //! Two ways to set that up: a Desktop Extension (`.mcpb` — a zip of a
 //! manifest and this program, installed by double-clicking it), or an entry
 //! in Claude Desktop's `claude_desktop_config.json` for the user to paste.
-//! Fascia never edits Claude's own configuration itself.
+//! Fascia never edits Claude's own configuration files itself.
+//!
+//! Claude Code connects over HTTP instead. It can be registered for the
+//! user with Claude Code's own `claude mcp add` (which the settings window
+//! can run when asked), or for one project with a `.mcp.json` in that
+//! project's folder, which Claude Code offers to use when it opens there.
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -43,6 +48,54 @@ pub fn desktop_config_entry(exe: &Path) -> String {
         }
     });
     serde_json::to_string_pretty(&config).unwrap_or_default()
+}
+
+/// Where Claude Code reaches the app's MCP server.
+pub fn mcp_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/mcp")
+}
+
+/// The arguments to `claude` that register Fascia with Claude Code for
+/// every project of this user.
+pub fn claude_code_add_args(port: u16) -> Vec<String> {
+    [
+        "mcp",
+        "add",
+        "--transport",
+        "http",
+        "--scope",
+        "user",
+        "fascia",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .chain([mcp_url(port)])
+    .collect()
+}
+
+/// A project's `.mcp.json` with Fascia's server added: `existing` (the
+/// file's current text, if there is one) keeps every other server and
+/// setting, and an existing `fascia` entry is replaced.
+pub fn merge_project_config(existing: Option<&str>, port: u16) -> Result<String, String> {
+    let mut config = match existing.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => serde_json::from_str::<Value>(text).map_err(|e| {
+            format!("the existing .mcp.json isn't valid JSON ({e}); fix or remove it first")
+        })?,
+        None => json!({}),
+    };
+    let root = config
+        .as_object_mut()
+        .ok_or("the existing .mcp.json isn't a JSON object")?;
+    let servers = root
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("`mcpServers` in the existing .mcp.json isn't an object")?;
+    servers.insert(
+        "fascia".into(),
+        json!({ "type": "http", "url": mcp_url(port) }),
+    );
+    Ok(serde_json::to_string_pretty(&config).unwrap_or_default() + "\n")
 }
 
 /// The extension's `manifest.json` (MCPB manifest 0.3), with the program at
@@ -189,6 +242,33 @@ fn zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_config_merges_into_whatever_is_there() {
+        let fresh: Value =
+            serde_json::from_str(&merge_project_config(None, 7341).unwrap()).unwrap();
+        assert_eq!(
+            fresh["mcpServers"]["fascia"],
+            json!({ "type": "http", "url": "http://127.0.0.1:7341/mcp" })
+        );
+
+        let existing = r#"{ "mcpServers": { "other": { "command": "x" }, "fascia": { "url": "old" } }, "note": 1 }"#;
+        let merged: Value =
+            serde_json::from_str(&merge_project_config(Some(existing), 8000).unwrap()).unwrap();
+        assert_eq!(merged["mcpServers"]["other"], json!({ "command": "x" }));
+        assert_eq!(
+            merged["mcpServers"]["fascia"]["url"],
+            json!("http://127.0.0.1:8000/mcp")
+        );
+        assert_eq!(merged["note"], json!(1));
+
+        assert!(merge_project_config(Some("not json"), 7341).is_err());
+        assert!(merge_project_config(Some("[1]"), 7341).is_err());
+        assert_eq!(
+            claude_code_add_args(7341).last().unwrap(),
+            "http://127.0.0.1:7341/mcp"
+        );
+    }
 
     #[test]
     fn crc32_matches_the_standard_check_value() {

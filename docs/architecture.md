@@ -14,6 +14,23 @@
     `names_match` ("crouch_walk" is "Crouch Walk", "upperarm l" is
     "UpperArm.L"): clips the model creates mid-turn must be usable in the
     same turn, so they can't be a fixed enum in the schema.
+  - **`plan.rs`** is the animation plan language: what a model writes
+    when it wants a whole motion rather than keys. A plan is a short
+    timeline of *semantic* actions (gaits, crouch, jump, fall, pushed,
+    wave, reach, hands on hips, look, nod, shake head, lean), each with a
+    duration and a few parameters, never a pose per frame. Parsing clamps
+    every number into the range the runtime supports (with a warning, as
+    `tools.rs` does) and places actions on the timeline: an action with no
+    `start` begins once everything listed before it has ended, so layering
+    one over another (wave while walking) takes an explicit `start`. Each
+    action drives *channels* (body, torso, head, left arm, right arm), and
+    two actions driving the same channel at once are rejected. Every
+    problem is reported at once, naming its action, so a model can fix them
+    all in one call. Only actions the runtime implements are offered; an
+    unknown type is refused with the supported list and what Fascia can't
+    do (turn, travel, handle objects). A plan serialises back to JSON
+    (`fascia-plan/1`) with its resolved timings, which is how it's stored
+    with the clip it made and how a model revises it.
   - **`chat.rs`** / **`provider.rs`** — a provider-neutral conversation
     (`Message::{User, Assistant, ToolResults}`) and one `ChatBackend` per
     *wire protocol*, not per vendor: OpenAI-compatible chat completions
@@ -159,6 +176,81 @@ feet explicitly.
   answers MCP calls, every frame and between frames (`about_to_wait`), so a
   client isn't kept waiting while the window is minimised.
 
+## Animation plans and motion evaluation
+
+The assistant's main tool, `plan_animation`, splits the work three ways:
+the model decides *what* happens and when (a plan, `ai/plan.rs`), the
+compiler decides *how* (`planner.rs`), and the evaluator checks the result
+(`evaluate.rs`), whose findings go back to the model for targeted
+corrections.
+
+- **`planner.rs`** compiles a plan into motion out of the same parts the
+  built-in clips are made of, so planted feet stay planted and limbs bend
+  the right way:
+  - The **body** (pelvis and legs) is a sequence of segments, one per
+    gait, crouch, jump, fall or push, with standing filling the gaps
+    (except after being pushed, which holds on the floor as the built-in
+    clip does). Gaits come from `gait_frame`, the rest from `action_frame`;
+    `Action` borrows its tracks, so a crouch of a given depth or a jump of
+    a given height is built on the fly from the built-in tracks.
+  - **Gait changes** blend gait parameters *and* cadence (phase is the
+    integral of a smoothstepped rate, in closed form), over a time set by
+    the change in floor speed (`GAIT_ACCELERATION`). Each leg keeps the
+    gait it landed with while planted and only takes up the new one during
+    its swing (`gait_frame_legs`), and a moving gait *stops with steps*
+    before standing or a non-gait action: the stride shrinks at the gait's
+    own cadence, then each foot takes one last zero-length step. Other body
+    changes ease out the offset from the pose being left (inertial
+    blending), over longer for a bigger change of pelvis height.
+  - **Gestures** layer on top for the channel they drive: a lean turns the
+    chest (and most of the head), a look, nod or shake turns the head, and
+    a reach, wave or hands-on-hips takes an arm over by giving its wrist a
+    target that `Frame::reaching_arm` reaches. That is two-bone arm IK in
+    the frame's world turns: bisect the elbow flexion for the
+    shoulder-to-wrist chord, aim it, then roll about the chord until the
+    elbow faces the pole. The forearm hinges about the upper arm's own
+    axis, so it can't bend backwards. Targets are relative to the chest, so
+    they follow a lean. Each gesture eases in and out, handing the arm back
+    to whatever the body is doing.
+  - A **looping** plan eases its last moments into its first frame.
+  - The result is sampled at 30 fps and reduced to keys
+    (`exchange::to_custom_clip`), so a plan makes an ordinary custom clip.
+    The clip keeps its plan (`keyframe::ClipPlan`: the plan JSON, a
+    revision number, and whether its keys have been edited by hand since);
+    revising a plan clip bumps the revision, a stale `revision` is refused,
+    and a clip with hand-made or hand-edited keys is only overwritten with
+    `replace`.
+- **`evaluate.rs`** measures a clip *as it will play* (baked from its keys,
+  feet re-attached) and reports numbers plus findings with time ranges
+  (and, for a plan clip, the actions running then) rather than a single
+  score:
+  - **Foot sliding**, at each foot's heel and ball. Fascia's gaits are in
+    place, so a planted point is measured against the floor's own speed (a
+    line fitted through nearby planted points' forward speeds, which
+    follows a gait speeding up or slowing down) plus any sideways motion,
+    with a tolerance of 0.1 m/s plus 6% of that speed. The floor speed is
+    reported too: it's the root motion an engine needs.
+  - **Floor penetration** (foot points below where they stand, any joint
+    below the floor), **hyperextended knees and elbows** (the hinge angle
+    about the limb's own side axis, carried with the joint), **balance**
+    (centre of mass outside the convex hull of everything touching the
+    floor within 0.3 s either side, sustained), **pops** (a frame-to-frame
+    jump much bigger than its neighbours'), and **time in the air**.
+  - Tests hold the evaluator to the built-in clips (clean, apart from the
+    push's deliberate slide and fall) and to deliberately broken keys, and
+    hold the planner to the evaluator: gesture plans must evaluate
+    spotless, and body plans free of errors.
+
+## Claude Code
+
+Claude Code reaches the app's MCP server over HTTP while Fascia is open.
+The repository's own `.mcp.json` registers it for anyone working on Fascia
+with Claude Code. For other projects, *Settings > Claude & MCP* can run
+Claude Code's own `claude mcp add` for the user (through `cmd /C` on
+Windows, where the CLI is a `.cmd` shim), or merge a `fascia` entry into a
+chosen project's `.mcp.json` (`bundle::merge_project_config`, keeping any
+other servers).
+
 ## Claude Desktop
 
 **`bundle.rs`** connects Fascia to Claude Desktop the way Blender's MCP
@@ -231,7 +323,34 @@ standard unzippers.
   came from sign-in or the user ticked "Remember". It also holds the MCP
   server's on/off and port, and the export folder (`Documents/Fascia`, or
   `FASCIA_EXPORT_DIR`).
+  `plan_animation` and `evaluate_animation` are applied here too: a plan
+  is compiled, evaluated, and either previewed (`validate_only`) or added
+  or revised as a clip, with the timeline, the evaluation and any runtime
+  notes returned to the model.
 - **`markdown.rs`** renders the subset of Markdown models actually write.
+
+## Windows and dialogs
+
+**`windows.rs`** holds the floating tool windows over the docks, opened
+from the toolbar, the *Window* menu or shortcuts. They only touch what
+`UiContext` lends them; running a plan or an MCP action goes back to
+`main.rs` through `UiOutcome`, so the plan editor's plans take exactly the
+path the assistant's do (`ai_host::execute` with `PlanAnimation`).
+
+- **Inspector** (Ctrl+I): the playing clip's overview, its keys (jump to
+  or delete one), its plan as a timeline with one row per body part
+  (click to seek), and a motion check — `evaluate.rs` run on the clip,
+  re-run once the clip has stopped changing for 0.4 s so dragging a key
+  doesn't re-check every frame; findings jump to their time.
+- **Plan editor** (Ctrl+P): plans built by hand from templates or from the
+  playing plan clip, validated live with `fascia_ai::plan::parse_plan`,
+  previewed as a timeline, then checked (`validate_only`) or created and
+  revised (passing the loaded revision). Plans copy and paste as JSON.
+- **Settings** (Ctrl+,): character and folders, viewport, the assistant's
+  tools and plan actions, Claude & MCP, and shortcuts.
+- **MCP activity** (Ctrl+M): each call's parsed input, result or error,
+  and timing.
+- **Dialogs**: About (F1), and a confirmation before deleting a clip.
 
 The bundled egui fonts cover only some symbols; a test in `ui.rs` scans
 the UI's string literals and fails on any character that would render as
@@ -239,8 +358,16 @@ an empty box.
 
 ## Known limitations
 
-- Custom clips are FK only: no IK targets (pin a hand or foot and let the
-  limb follow), so planted feet in a custom walk are the animator's job.
+- Hand-keyed custom clips are FK only: no IK targets (pin a hand or foot
+  and let the limb follow), so planted feet in a hand-keyed walk are the
+  animator's job. Plan clips use IK for feet and reaching hands.
+- Gaits place each planted foot by stride and phase, so starting, stopping
+  or changing gait (in a plan, or between clips live) changes the stride
+  over a step or two, and planted feet can slip briefly while it does; the
+  evaluation reports it and the plan result says so. Removing it means
+  generating gaits from integrated ground speed instead.
+- No getting-up motion: after `pushed`, a plan can only blend back to
+  standing, which the evaluation flags.
 - Import only understands animation made for Fascia's own skeleton; no
   retargeting yet. No FBX (export glTF and convert in Blender if needed).
 - One character on screen at a time, and no props.

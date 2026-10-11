@@ -14,6 +14,8 @@
 //! [`ChatBackend`] trait.
 //!
 //! - [`tools`] — the tool catalogue, its JSON schemas, and argument parsing.
+//! - [`plan`] — the animation plan language: semantic actions on a
+//!   timeline, validated before the host compiles them into motion.
 //! - [`chat`] — provider-neutral conversation types.
 //! - [`provider`] — provider settings, model listing, and the two protocol adapters.
 //! - [`oauth`] — "Sign in with OpenRouter" (OAuth PKCE).
@@ -25,12 +27,14 @@ pub mod agent;
 pub mod chat;
 pub mod mcp;
 pub mod oauth;
+pub mod plan;
 pub mod provider;
 pub mod runner;
 pub mod tools;
 
 pub use agent::{Agent, AgentEvent, Host, SYSTEM_PROMPT};
 pub use chat::{AssistantTurn, ChatBackend, ChatRequest, Message, ToolCall, ToolResult};
+pub use plan::AnimationPlan;
 pub use provider::{list_models, ModelInfo, ProviderConfig, ProviderKind};
 pub use runner::{spawn_turn, HostRequest, Turn, TurnEvent};
 pub use tools::{parse_call, tool_specs, Command, ToolSpec};

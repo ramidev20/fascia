@@ -241,6 +241,18 @@ impl Gait {
         })
     }
 
+    /// How fast the floor runs back under a planted foot at normal cadence,
+    /// in leg lengths per second: the speed the gait would travel at with
+    /// root motion.
+    /// Fraction of the cycle a foot spends on the ground.
+    pub fn duty(&self) -> f32 {
+        self.duty
+    }
+
+    pub fn floor_speed(&self) -> f32 {
+        self.stride / (self.duty * self.period).max(1e-3)
+    }
+
     /// Field-wise blend between two gaits, used to cross-fade clips. Every
     /// clip is the same procedural gait with different numbers, so blending
     /// the numbers rather than two finished poses keeps the feet IK-planted
@@ -498,10 +510,109 @@ impl Frame {
         pose
     }
 
+    /// Pelvis offset from its bind position, in leg lengths.
+    pub(crate) fn pelvis_offset(&self) -> Vec3 {
+        self.pelvis
+    }
+
+    /// Turns the chest and the head by further world-space rotations, on
+    /// top of whatever they're doing. The arms are world-space turns too,
+    /// so they keep their direction while the shoulders move under them.
+    pub(crate) fn turn_upper_body(&mut self, torso: Quat, head: Quat) {
+        self.torso = torso * self.torso;
+        self.head = head * self.head;
+    }
+
+    /// The way the chest faces, its up, and its right, in world space.
+    pub(crate) fn chest_axes(&self, rig: &Rig) -> [Vec3; 3] {
+        let basis = rig.basis;
+        [basis.forward, basis.up, basis.right].map(|axis| self.torso * axis)
+    }
+
+    /// Where the hip joint on `side` ends up once this frame is resolved.
+    pub(crate) fn hip(&self, rig: &Rig, side: usize) -> Option<Vec3> {
+        let leg = rig.legs[side]?;
+        Some(
+            leg.hip_bind
+                + hip_shift(rig, &leg, self.pelvis_rotation)
+                + self.pelvis * rig.leg_length(),
+        )
+    }
+
+    /// Eases the arm on `side` toward `arm` by `weight` (0 leaves it, 1
+    /// replaces it): how a gesture takes an arm over from a gait and hands
+    /// it back.
+    pub(crate) fn blend_arm(&mut self, side: usize, arm: &ArmFrame, weight: f32) {
+        let weight = weight.clamp(0.0, 1.0);
+        let base = &mut self.arms[side];
+        base.upper = base.upper.slerp(arm.upper, weight).normalize();
+        base.elbow = lerp(base.elbow, arm.elbow, weight);
+        base.wrist = base.wrist.slerp(arm.wrist, weight).normalize();
+    }
+
+    /// The arm on `side` reaching its wrist to `target` (model space), with
+    /// the elbow toward `pole` and the hand bent `wrist` radians: two-bone
+    /// IK for the arms, in this frame's world turns.
+    ///
+    /// The elbow flexion is found first — the shoulder-to-wrist chord
+    /// shortens steadily as the elbow folds, so bisect for the one that
+    /// spans the reach (clamped to what the arm can span, short of locking
+    /// straight). Then the upper arm turns the least that aims that chord
+    /// at the target, and finally rolls about the chord until the elbow
+    /// faces the pole. The forearm hinges about the upper arm's own axis,
+    /// so it can't bend backwards whatever the target.
+    pub(crate) fn reaching_arm(
+        &self,
+        rig: &Rig,
+        side: usize,
+        target: Vec3,
+        pole: Vec3,
+        wrist: f32,
+    ) -> ArmFrame {
+        let bones = rig.arms[side];
+        let upper = bones.elbow_bind - bones.shoulder_bind;
+        let fore = bones.wrist_bind - bones.elbow_bind;
+        let chord = |elbow: f32| upper + rig.swing(elbow) * fore;
+
+        let shoulder = self.shoulder(rig, side);
+        let reach = target - shoulder;
+        let (mut straight, mut folded) = (-0.45f32, 2.6f32);
+        for _ in 0..24 {
+            let mid = 0.5 * (straight + folded);
+            if chord(mid).length() > reach.length() {
+                straight = mid;
+            } else {
+                folded = mid;
+            }
+        }
+        let elbow = 0.5 * (straight + folded);
+        let Some(direction) = reach.try_normalize() else {
+            return self.arms[side];
+        };
+        let aim = Quat::from_rotation_arc(chord(elbow).normalize(), direction);
+        // Roll about the chord so the elbow, wherever the aim left it,
+        // faces the pole.
+        let flat = |v: Vec3| v - direction * v.dot(direction);
+        let (elbow_now, toward) = (flat(aim * upper), flat(pole));
+        let roll = if elbow_now.length_squared() > 1e-10 && toward.length_squared() > 1e-10 {
+            direction
+                .dot(elbow_now.cross(toward))
+                .atan2(elbow_now.dot(toward))
+        } else {
+            0.0
+        };
+        ArmFrame::new(
+            rig,
+            Quat::from_axis_angle(direction, roll) * aim,
+            elbow,
+            wrist,
+        )
+    }
+
     /// Where the shoulder joint on `side` ends up once this frame is
     /// resolved: the pelvis, then the spine turn split the way `resolve`
     /// splits it, carry it there.
-    fn shoulder(&self, rig: &Rig, side: usize) -> Vec3 {
+    pub(crate) fn shoulder(&self, rig: &Rig, side: usize) -> Vec3 {
         let turn = self.torso * self.pelvis_rotation.inverse();
         let belly_turn = match rig.spine {
             Some(_) => Quat::IDENTITY.slerp(turn, 0.5),
@@ -635,13 +746,21 @@ pub fn hip_shift(rig: &Rig, leg: &LegRig, pelvis_rotation: Quat) -> Vec3 {
 /// construction; the pelvis, spine, head and arms are layered on top, each
 /// phased against the same foot events so the whole body moves as one.
 pub fn gait_frame(rig: &Rig, gait: &Gait, normalized_time: f32) -> Frame {
+    gait_frame_legs(rig, gait, [gait, gait], normalized_time)
+}
+
+/// `gait_frame` with each leg's footwork taken from its own gait in `legs`,
+/// while the body (pelvis, torso, arms) follows `gait`. Changing gait this
+/// way lets a planted foot keep the stride it landed with — blending a
+/// planted foot's stride would drag it across the floor — and pick up the
+/// new one only as it swings.
+pub fn gait_frame_legs(rig: &Rig, gait: &Gait, legs: [&Gait; 2], normalized_time: f32) -> Frame {
     let basis = rig.basis;
     let leg_length = rig.leg_length();
     let phase = normalized_time.rem_euclid(1.0);
     // Cosines peaking at a given phase, once or twice per cycle.
     let wave = |at: f32| (TAU * (phase - at)).cos();
     let twice = |at: f32| (2.0 * TAU * (phase - at)).cos();
-    let times = key_times(gait.duty);
     let sole_y = rig.ground_y + rig.ankle_to_sole;
     let mid_stance = gait.duty * 0.5;
 
@@ -671,27 +790,29 @@ pub fn gait_frame(rig: &Rig, gait: &Gait, normalized_time: f32) -> Frame {
     let mut leg_phases = [0.0f32; 2];
     for side in 0..2 {
         let Some(leg) = rig.legs[side] else { continue };
+        let foot = legs[side];
+        let times = key_times(foot.duty);
         let p = (phase + 0.5 * side as f32).rem_euclid(1.0);
-        let pitch = sample(&gait.pitch, &times, p);
+        let pitch = sample(&foot.pitch, &times, p);
         let roll = roll_offset(&leg, pitch);
         // Each foot keeps its own line, drawn in toward the midline a
         // little (more when running) but never crossing it.
         let track = basis.right * leg.ankle_bind.dot(basis.right);
-        let track = center + (track - center) * (1.0 - gait.narrow);
-        let forward = leg.hip_bind.dot(basis.forward) + foot_forward(p, gait) * leg_length;
-        let up = sole_y + sample(&gait.lift, &times, p) * leg_length;
+        let track = center + (track - center) * (1.0 - foot.narrow);
+        let forward = leg.hip_bind.dot(basis.forward) + foot_forward(p, foot) * leg_length;
+        let up = sole_y + sample(&foot.lift, &times, p) * leg_length;
         ankles[side] = track + basis.forward * (forward + roll.x) + basis.up * (up + roll.y);
 
         // Toes stay flat on the floor while the foot rolls over them, then
         // ease back in line with the foot early in swing.
-        let hold = if p < gait.duty {
+        let hold = if p < foot.duty {
             1.0
         } else {
-            1.0 - smoothstep((p - gait.duty) / (1.0 - gait.duty) / 0.35)
+            1.0 - smoothstep((p - foot.duty) / (1.0 - foot.duty) / 0.35)
         };
         toe_bends[side] = -pitch.min(0.0) * hold;
         pitches[side] = pitch;
-        flexes[side] = sample(&gait.flex, &times, p);
+        flexes[side] = sample(&foot.flex, &times, p);
         leg_phases[side] = p;
     }
 
@@ -714,7 +835,7 @@ pub fn gait_frame(rig: &Rig, gait: &Gait, normalized_time: f32) -> Frame {
     let handover = 0.02 * leg_length;
     for side in 0..2 {
         let Some(leg) = rig.legs[side] else { continue };
-        let weight = stance_weight(leg_phases[side], gait);
+        let weight = stance_weight(leg_phases[side], legs[side]);
         if weight <= 0.0 {
             continue;
         }

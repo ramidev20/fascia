@@ -104,6 +104,21 @@ pub fn blend_poses(a: &[JointPose], b: &[JointPose], t: f32) -> Vec<JointPose> {
         .collect()
 }
 
+/// The plan a clip was made from (see `planner.rs`), kept with it so the
+/// clip can be revised by changing the plan — slow down one action, keep
+/// the rest — instead of reverse-engineering its keys.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipPlan {
+    /// The plan as `AnimationPlan::to_json` writes it.
+    pub spec: Value,
+    /// 1 when first made, bumped by every revision, so a revision based on
+    /// a stale read can be refused.
+    pub revision: u32,
+    /// Whether the keys have been edited by hand since the plan made them:
+    /// revising the plan would throw that work away.
+    pub keys_edited: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CustomClip {
     pub name: String,
@@ -113,6 +128,7 @@ pub struct CustomClip {
     pub interpolation: Interpolation,
     /// Sorted by time; never empty.
     pub keys: Vec<Keyframe>,
+    pub plan: Option<ClipPlan>,
 }
 
 impl CustomClip {
@@ -123,6 +139,7 @@ impl CustomClip {
             looping,
             interpolation: Interpolation::Smooth,
             keys: vec![Keyframe { time: 0.0, ..first }],
+            plan: None,
         }
     }
 
@@ -236,7 +253,7 @@ impl CustomClip {
                 json!({ "time": key.time, "joints": joints })
             })
             .collect();
-        json!({
+        let mut value = json!({
             "format": FORMAT,
             "app": "Fascia",
             "name": self.name,
@@ -247,7 +264,15 @@ impl CustomClip {
                 Interpolation::Smooth => "smooth",
             },
             "keys": keys,
-        })
+        });
+        if let Some(plan) = &self.plan {
+            value["plan"] = json!({
+                "spec": plan.spec,
+                "revision": plan.revision,
+                "keys_edited": plan.keys_edited,
+            });
+        }
+        value
     }
 
     pub fn from_json(value: &Value) -> Result<Self, String> {
@@ -301,6 +326,11 @@ impl CustomClip {
                 _ => Interpolation::Smooth,
             },
             keys,
+            plan: value["plan"]["spec"].is_object().then(|| ClipPlan {
+                spec: value["plan"]["spec"].clone(),
+                revision: value["plan"]["revision"].as_u64().unwrap_or(1) as u32,
+                keys_edited: value["plan"]["keys_edited"].as_bool().unwrap_or(false),
+            }),
         })
     }
 }
@@ -387,5 +417,15 @@ mod tests {
         assert!((a.translation - b.translation).length() < 1e-6);
 
         assert!(CustomClip::from_json(&json!({ "name": "x" })).is_err());
+
+        clip.plan = Some(ClipPlan {
+            spec: json!({ "format": "fascia-plan/1", "actions": [] }),
+            revision: 3,
+            keys_edited: true,
+        });
+        assert_eq!(
+            CustomClip::from_json(&clip.to_json()).unwrap().plan,
+            clip.plan
+        );
     }
 }

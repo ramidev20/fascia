@@ -1,3 +1,4 @@
+use crate::plan::{self, AnimationPlan};
 use serde_json::{json, Map, Value};
 use std::ops::RangeInclusive;
 
@@ -66,6 +67,21 @@ pub struct KeyframeEdit {
     pub pelvis_offset_m: Option<[f32; 3]>,
 }
 
+/// A plan to turn into a custom clip (see [`plan`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanRequest {
+    pub plan: AnimationPlan,
+    /// Compile and evaluate it, but leave the scene alone: a preview of
+    /// what the plan would make.
+    pub validate_only: bool,
+    /// Allow overwriting a clip of the same name that wasn't made by a plan
+    /// or has been edited by hand since.
+    pub replace: bool,
+    /// The revision the model believes the clip it's replacing is at, so a
+    /// revision based on a stale read is refused rather than applied.
+    pub revision: Option<u32>,
+}
+
 /// A validated tool call: everything a model can ask the engine to do.
 /// Ranges are already enforced, so a host can apply these directly. Clip
 /// and joint names are passed through as written; the host knows which
@@ -119,6 +135,13 @@ pub enum Command {
     ImportAnimation {
         path: String,
     },
+    /// Makes (or revises) a custom clip from a plan of semantic actions.
+    PlanAnimation(PlanRequest),
+    /// Measures a clip's motion for problems: feet sliding or sinking,
+    /// joints bent the wrong way, balance, pops.
+    EvaluateAnimation {
+        clip: Option<String>,
+    },
 }
 
 /// File formats a clip can be exported as.
@@ -161,6 +184,8 @@ impl Command {
             Command::InspectClip { .. } => "inspect_clip",
             Command::ExportClip { .. } => "export_clip",
             Command::ImportAnimation { .. } => "import_animation",
+            Command::PlanAnimation(_) => "plan_animation",
+            Command::EvaluateAnimation { .. } => "evaluate_animation",
         }
     }
 }
@@ -313,6 +338,35 @@ pub fn tool_specs(clips: &[&str]) -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "plan_animation",
+            description: "The main way to make a motion. Describe it as a short timeline of \
+                semantic actions (walk, crouch, jump, wave, reach, look, nod, lean...) and Fascia \
+                generates it with its own IK, so feet stay planted and limbs bend the right way, \
+                then saves it as an editable custom clip and plays it. Actions run one after \
+                another; give `start` to run one alongside another on a different body part \
+                (wave while walking). The result reports the timeline and a motion evaluation; \
+                fix what it flags. To revise a clip made this way, read its plan with \
+                inspect_clip, change only the actions the user asked about, and send the whole \
+                plan back under the same name. validate_only previews without changing anything.",
+            parameters: object(
+                json!({
+                    "name": { "type": "string", "description": "Clip name. Reusing a plan clip's name revises it." },
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": plan::MAX_ACTIONS,
+                        "items": plan::action_schema(),
+                    },
+                    "looping": { "type": "boolean", "description": "Default false. A looping clip blends its end back into its start." },
+                    "duration": number("Total seconds; default: when the last action ends. Longer holds the end.", &plan::PLAN_SECONDS),
+                    "validate_only": { "type": "boolean", "description": "Check and evaluate the plan without creating or changing the clip." },
+                    "replace": { "type": "boolean", "description": "Allow overwriting a same-named clip that has hand-made or hand-edited keys." },
+                    "revision": { "type": "integer", "minimum": 0, "description": "When revising, the revision inspect_clip reported; refused if the clip has changed since." },
+                }),
+                &["name", "actions"],
+            ),
+        },
+        ToolSpec {
             name: "create_clip",
             description: "Create a custom keyframed clip and make it the one being edited and \
                 played. Its first key (at 0 s) starts from the rest pose, the pose on screen now, \
@@ -377,6 +431,18 @@ pub fn tool_specs(clips: &[&str]) -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "evaluate_animation",
+            description: "Measure a clip's motion (built-in or custom; default: the one playing) \
+                for problems a viewer would notice: feet sliding while planted, feet or hands \
+                sinking into the floor, knees or elbows bent backwards, the body leaning outside \
+                its support, sudden pops, and time in the air. Returns numbers plus findings with \
+                the time ranges (and, for plan clips, the actions) they happen in.",
+            parameters: object(
+                json!({ "clip": clip("Defaults to the clip playing.") }),
+                &[],
+            ),
+        },
+        ToolSpec {
             name: "export_clip",
             description:
                 "Export a clip (built-in or custom; default: the one playing) to the user's \
@@ -406,15 +472,15 @@ pub fn tool_specs(clips: &[&str]) -> Vec<ToolSpec> {
 
 /// Reads arguments out of a tool call's JSON object, clamping numbers into
 /// range and recording what it had to change.
-struct Args<'a> {
+pub(crate) struct Args<'a> {
     map: &'a Map<String, Value>,
-    warnings: Vec<String>,
+    pub(crate) warnings: Vec<String>,
 }
 
 static EMPTY: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
 
 impl<'a> Args<'a> {
-    fn new(arguments: &'a Value, known: &[&str]) -> Result<Self, String> {
+    pub(crate) fn new(arguments: &'a Value, known: &[&str]) -> Result<Self, String> {
         // `null` stands in for "no arguments" from some models.
         let map = match arguments {
             Value::Object(map) => map,
@@ -434,7 +500,11 @@ impl<'a> Args<'a> {
         self.map.get(key).filter(|value| !value.is_null())
     }
 
-    fn f32(&mut self, key: &str, range: &RangeInclusive<f32>) -> Result<Option<f32>, String> {
+    pub(crate) fn f32(
+        &mut self,
+        key: &str,
+        range: &RangeInclusive<f32>,
+    ) -> Result<Option<f32>, String> {
         let Some(value) = self.get(key) else {
             return Ok(None);
         };
@@ -517,7 +587,11 @@ impl<'a> Args<'a> {
         Ok(Some(out))
     }
 
-    fn choice<T: Copy>(&self, key: &str, options: &[(&str, T)]) -> Result<Option<T>, String> {
+    pub(crate) fn choice<T: Copy>(
+        &self,
+        key: &str,
+        options: &[(&str, T)],
+    ) -> Result<Option<T>, String> {
         let Some(text) = self.str(key)? else {
             return Ok(None);
         };
@@ -587,6 +661,16 @@ pub fn parse_call(name: &str, arguments: &Value) -> Result<Parsed, String> {
         "inspect_clip" => &["clip"],
         "export_clip" => &["clip", "format", "file_name"],
         "import_animation" => &["path"],
+        "plan_animation" => &[
+            "name",
+            "actions",
+            "looping",
+            "duration",
+            "validate_only",
+            "replace",
+            "revision",
+        ],
+        "evaluate_animation" => &["clip"],
         _ => {
             let names: Vec<_> = tool_specs(&[]).iter().map(|spec| spec.name).collect();
             return Err(format!(
@@ -685,6 +769,25 @@ pub fn parse_call(name: &str, arguments: &Value) -> Result<Parsed, String> {
         "import_animation" => Command::ImportAnimation {
             path: args.required_str("path")?,
         },
+        "plan_animation" => {
+            let name = args.required_str("name")?;
+            let looping = args.bool("looping")?.unwrap_or(false);
+            let duration = args.f32("duration", &plan::PLAN_SECONDS)?;
+            let actions = args.get("actions").ok_or("`actions` is required")?;
+            let (plan, warnings) = plan::parse_plan(&name, looping, duration, actions)?;
+            args.warnings.extend(warnings);
+            Command::PlanAnimation(PlanRequest {
+                plan,
+                validate_only: args.bool("validate_only")?.unwrap_or(false),
+                replace: args.bool("replace")?.unwrap_or(false),
+                revision: args
+                    .f32("revision", &(0.0..=u32::MAX as f32))?
+                    .map(|r| r.round() as u32),
+            })
+        }
+        "evaluate_animation" => Command::EvaluateAnimation {
+            clip: args.str("clip")?.map(str::to_string),
+        },
         _ => unreachable!("tool names are matched above"),
     };
 
@@ -709,6 +812,7 @@ mod tests {
                     "clip" | "joint" | "name" | "path" => json!("Walk"),
                     "format" => json!("glb"),
                     "time" | "duration" => json!(1.0),
+                    "actions" => json!([{ "type": "nod" }]),
                     other => panic!("no sample value for required `{other}`"),
                 };
                 args.insert(key.to_string(), value);
@@ -729,6 +833,7 @@ mod tests {
                     let value = match key {
                         "time" | "duration" => json!(1.0),
                         "format" => json!("bvh"),
+                        "actions" => json!([{ "type": "wave", "hand": "left" }]),
                         _ => json!("Walk"),
                     };
                     (key.to_string(), value)
@@ -803,6 +908,44 @@ mod tests {
 
         let parsed = parse_call("inspect_scene", &json!({ "verbose": true })).unwrap();
         assert_eq!(parsed.warnings, vec!["ignored unknown argument `verbose`"]);
+    }
+
+    #[test]
+    fn plans_parse_into_a_request_and_bad_plans_explain_themselves() {
+        let parsed = parse_call(
+            "plan_animation",
+            &json!({
+                "name": "Hello",
+                "actions": [
+                    { "type": "walk", "duration": 2 },
+                    { "type": "wave", "start": 0, "speed": 3 },
+                ],
+                "revision": 2,
+            }),
+        )
+        .unwrap();
+        let Command::PlanAnimation(request) = parsed.command else {
+            panic!("expected PlanAnimation");
+        };
+        assert_eq!(request.plan.name, "Hello");
+        assert_eq!(request.plan.actions.len(), 2);
+        assert_eq!(request.revision, Some(2));
+        assert!(!request.validate_only && !request.replace);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.contains("actions[1] (wave)")),
+            "{:?}",
+            parsed.warnings
+        );
+
+        let error = parse_call(
+            "plan_animation",
+            &json!({ "name": "x", "actions": [{ "type": "backflip" }] }),
+        )
+        .unwrap_err();
+        assert!(error.contains("Supported types"), "{error}");
     }
 
     #[test]

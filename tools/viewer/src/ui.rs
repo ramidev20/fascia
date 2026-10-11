@@ -1,7 +1,8 @@
 //! The editor chrome around the viewport: menu bar, toolbar, the left
 //! hierarchy/inspector dock (body, skeleton tree + joint inspector,
 //! animations, scene), the right dock (AI assistant, statistics), and the
-//! timeline with its keyframe track.
+//! timeline with its keyframe track. Floating windows and dialogs are in
+//! `windows.rs`.
 
 use crate::ai_panel::{AiAction, AiPanel};
 use crate::animation::{AnimationClip, AnimationState};
@@ -11,8 +12,9 @@ use crate::keyframe::{is_poseable, joint_label, Interpolation};
 use crate::scene::{side_color, Figure};
 use crate::skeleton::JointPose;
 use crate::viewport::{self, ViewportScene, ViewportState};
+use crate::windows::{InspectorTab, SettingsTab, Windows};
 use egui::{Color32, Pos2, Rect, Sense, Stroke};
-use fascia_ai::tools::{DisplayMode, ExportFormat};
+use fascia_ai::tools::{DisplayMode, ExportFormat, PlanRequest};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use std::f32::consts::FRAC_PI_2;
 
@@ -41,8 +43,8 @@ pub const DISPLAY_MODES: [(DisplayMode, &str, &str); 4] = [
 ];
 
 const ACCENT: Color32 = Color32::from_rgb(0, 92, 128);
-const ACCENT_BRIGHT: Color32 = Color32::from_rgb(90, 175, 230);
-const KEY_COLOR: Color32 = Color32::from_rgb(230, 190, 70);
+pub(crate) const ACCENT_BRIGHT: Color32 = Color32::from_rgb(90, 175, 230);
+pub(crate) const KEY_COLOR: Color32 = Color32::from_rgb(230, 190, 70);
 
 /// Which page the right-hand dock shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,6 +140,8 @@ pub struct UiOutcome {
     pub viewport: Option<Rect>,
     pub file: Option<FileAction>,
     pub mcp: Option<McpAction>,
+    /// A plan from the plan editor, to run like the assistant's.
+    pub plan: Option<PlanRequest>,
 }
 
 /// File operations that need a dialog (opened by `main.rs`).
@@ -154,6 +158,11 @@ pub enum McpAction {
     /// Build `Fascia.mcpb` for one-click install in Claude Desktop.
     CreateDesktopExtension,
     OpenClaudeConfigFolder,
+    /// Run `claude mcp add` to register Fascia with Claude Code.
+    AddToClaudeCode,
+    /// Ask for a project folder and write Fascia into its `.mcp.json`.
+    WriteProjectConfig,
+    ClearLog,
 }
 
 /// One tool call an MCP client made.
@@ -161,6 +170,10 @@ pub struct McpCall {
     pub tool: &'static str,
     pub ok: bool,
     pub at: std::time::Instant,
+    /// The parsed command, and the result or error, abbreviated.
+    pub input: String,
+    pub result: String,
+    pub millis: f32,
 }
 
 /// The MCP server, for its menu.
@@ -213,6 +226,7 @@ pub struct UiContext<'a> {
     pub notice: Option<&'a str>,
     /// A file operation asked for while drawing.
     pub file_action: Option<FileAction>,
+    pub windows: &'a mut Windows,
 }
 
 impl UiContext<'_> {
@@ -319,12 +333,34 @@ pub fn draw_editor_ui(ui: &mut egui::Ui, ctx: &mut UiContext) -> UiOutcome {
             ctx.viewport,
         ));
     });
+    let egui = ui.ctx().clone();
+    crate::windows::show(&egui, ctx, &mut outcome);
     outcome.file = ctx.file_action.take();
     outcome
 }
 
 fn handle_shortcuts(ui: &mut egui::Ui, ctx: &mut UiContext) {
-    if ui.ctx().egui_wants_keyboard_input() {
+    let command = |key| ui.input(|i| i.modifiers.command && i.key_pressed(key));
+    let windows = &mut *ctx.windows;
+    if command(egui::Key::I) {
+        windows.inspector = !windows.inspector;
+    }
+    if command(egui::Key::P) {
+        windows.plan_editor = !windows.plan_editor;
+    }
+    if command(egui::Key::M) {
+        windows.mcp_log = !windows.mcp_log;
+    }
+    if command(egui::Key::Comma) {
+        windows.settings = !windows.settings;
+    }
+    if command(egui::Key::S) {
+        ctx.editor.save_now();
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::F1)) {
+        ctx.windows.about = true;
+    }
+    if ui.ctx().egui_wants_keyboard_input() || ui.input(|i| i.modifiers.command) {
         return;
     }
     let pressed = |key| ui.input(|i| i.key_pressed(key));
@@ -415,8 +451,13 @@ fn draw_menu_bar(ui: &mut egui::Ui, ctx: &mut UiContext, outcome: &mut UiOutcome
                         ctx.new_clip(true);
                         ui.close();
                     }
-                    if ui.button("Save clips now").clicked() {
+                    if ui.button("Save clips now (Ctrl+S)").clicked() {
                         ctx.editor.save_now();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Settings... (Ctrl+,)").clicked() {
+                        ctx.windows.settings = true;
                         ui.close();
                     }
                     ui.separator();
@@ -481,27 +522,33 @@ fn draw_menu_bar(ui: &mut egui::Ui, ctx: &mut UiContext, outcome: &mut UiOutcome
                     ui.selectable_value(&mut ctx.state.character, Character::Male, "Male");
                     ui.selectable_value(&mut ctx.state.character, Character::Female, "Female");
                 });
+                ui.menu_button("Window", |ui| {
+                    let windows = &mut *ctx.windows;
+                    ui.checkbox(&mut windows.inspector, "Inspector (Ctrl+I)");
+                    ui.checkbox(&mut windows.plan_editor, "Plan editor (Ctrl+P)");
+                    ui.checkbox(&mut windows.mcp_log, "MCP activity (Ctrl+M)");
+                    ui.checkbox(&mut ctx.state.show_right_dock, "AI / statistics dock");
+                    ui.separator();
+                    if ui.button("Motion check").clicked() {
+                        windows.inspect(InspectorTab::Check);
+                        ui.close();
+                    }
+                    if ui.button("Settings... (Ctrl+,)").clicked() {
+                        windows.settings = true;
+                        ui.close();
+                    }
+                });
                 draw_mcp_menu(ui, ctx, outcome);
                 ui.menu_button("Help", |ui| {
                     ui.strong("Fascia");
                     ui.label("Character animation viewer and keyframe editor.");
                     ui.separator();
-                    egui::Grid::new("shortcuts").num_columns(2).show(ui, |ui| {
-                        for (key, what) in [
-                            ("Space", "Play / pause"),
-                            ("1 2 3 4", "Shaded / wire / x-ray / bones"),
-                            ("J  B  G", "Joints / skeleton / ghosts"),
-                            ("K", "Add key at the playhead"),
-                            ("Del", "Delete the key at the playhead"),
-                            ("Left Right", "Previous / next key"),
-                            ("F", "Focus the selected joint"),
-                            ("Esc", "Deselect"),
-                        ] {
-                            ui.monospace(key);
-                            ui.label(what);
-                            ui.end_row();
-                        }
-                    });
+                    crate::windows::shortcuts(ui);
+                    ui.separator();
+                    if ui.button("About Fascia (F1)").clicked() {
+                        ctx.windows.about = true;
+                        ui.close();
+                    }
                 });
             });
         });
@@ -557,6 +604,21 @@ fn draw_toolbar(ui: &mut egui::Ui, ctx: &mut UiContext, outcome: &mut UiOutcome)
             {
                 outcome.reset_camera_requested = true;
             }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let windows = &mut *ctx.windows;
+                if ui
+                    .button("Settings")
+                    .on_hover_text("Settings (Ctrl+,)")
+                    .clicked()
+                {
+                    windows.settings = !windows.settings;
+                }
+                ui.toggle_value(&mut windows.plan_editor, "Plan")
+                    .on_hover_text("Plan editor: build a motion from actions (Ctrl+P)");
+                ui.toggle_value(&mut windows.inspector, "Inspector")
+                    .on_hover_text("Clip overview, keys, plan and motion check (Ctrl+I)");
+            });
         });
     });
 }
@@ -875,7 +937,7 @@ fn draw_left_dock(ui: &mut egui::Ui, ctx: &mut UiContext) {
         });
 }
 
-fn section(ui: &mut egui::Ui, title: &str) {
+pub(crate) fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(4.0);
     ui.label(egui::RichText::new(title).strong().color(ACCENT_BRIGHT));
 }
@@ -1211,6 +1273,7 @@ fn draw_clips(ui: &mut egui::Ui, ctx: &mut UiContext) {
             clip.duration,
             clip.keys.len()
         );
+        let from_plan = clip.plan.is_some();
         ui.horizontal(|ui| {
             if ui.selectable_label(active, summary).clicked() {
                 ctx.editor.activate(index);
@@ -1223,11 +1286,14 @@ fn draw_clips(ui: &mut egui::Ui, ctx: &mut UiContext) {
                 {
                     delete = Some(index);
                 }
+                if from_plan {
+                    ui.weak("plan");
+                }
             });
         });
     }
     if let Some(index) = delete {
-        ctx.editor.delete_clip(index);
+        ctx.windows.confirm_delete = Some(index);
     }
 
     if let Some(index) = ctx.editor.active {
@@ -1285,9 +1351,29 @@ fn draw_clips(ui: &mut egui::Ui, ctx: &mut UiContext) {
                 clip.interpolation = interpolation;
             });
         }
+        ui.horizontal(|ui| {
+            if ui.button("Inspect").clicked() {
+                ctx.windows.inspect(InspectorTab::Overview);
+            }
+            if ui.button("Check motion").clicked() {
+                ctx.windows.inspect(InspectorTab::Check);
+            }
+            if clip.plan.is_some() && ui.button("Edit plan...").clicked() {
+                ctx.windows.edit_plan_of(&clip);
+            }
+        });
         ui.weak(
             "Select a joint (Skeleton tab or click it) and turn it; a key is made at the playhead.",
         );
+    } else {
+        ui.horizontal(|ui| {
+            if ui.button("Plan a motion...").clicked() {
+                ctx.windows.plan_editor = true;
+            }
+            if ui.button("Check motion").clicked() {
+                ctx.windows.inspect(InspectorTab::Check);
+            }
+        });
     }
     if let Some(dir) = ctx.editor.clips_dir() {
         ui.add_space(6.0);
@@ -1392,6 +1478,18 @@ fn draw_mcp_menu(ui: &mut egui::Ui, ctx: &mut UiContext, outcome: &mut UiOutcome
         });
 
         ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Claude settings...").clicked() {
+                ctx.windows.settings = true;
+                ctx.windows.settings_tab = SettingsTab::Claude;
+                ui.close();
+            }
+            if ui.button("Activity (Ctrl+M)").clicked() {
+                ctx.windows.mcp_log = true;
+                ui.close();
+            }
+        });
+        let mcp = &ctx.mcp;
         match &mcp.client {
             Some(client) => ui.label(format!("Last client: {client}")),
             None => ui.weak("No client has connected yet."),
@@ -1441,6 +1539,7 @@ mod tests {
             ("ai_panel.rs", include_str!("ai_panel.rs")),
             ("viewport.rs", include_str!("viewport.rs")),
             ("animation.rs", include_str!("animation.rs")),
+            ("windows.rs", include_str!("windows.rs")),
         ];
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});

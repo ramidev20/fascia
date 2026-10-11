@@ -280,6 +280,15 @@ impl Editor {
         self.dir.as_ref()
     }
 
+    /// Records a change to a clip's keys or timing, which a plan it was
+    /// made from no longer describes.
+    fn edited(&mut self, index: usize) {
+        if let Some(plan) = &mut self.clips[index].plan {
+            plan.keys_edited = true;
+        }
+        self.touch(index);
+    }
+
     fn touch(&mut self, index: usize) {
         let name = self.clips[index].name.clone();
         if !self.dirty.contains(&name) {
@@ -345,6 +354,15 @@ impl Editor {
         index
     }
 
+    /// Puts `clip` in place of clip `index` (keeping its name), saves it,
+    /// and plays it from the start.
+    pub fn replace_clip(&mut self, index: usize, mut clip: CustomClip) {
+        clip.name = self.clips[index].name.clone();
+        self.clips[index] = clip;
+        self.activate(index);
+        self.touch(index);
+    }
+
     pub fn activate(&mut self, index: usize) {
         if index < self.clips.len() {
             self.active = Some(index);
@@ -388,7 +406,7 @@ impl Editor {
             for key in &mut clip.keys {
                 key.time = key.time.min(clip.duration);
             }
-            self.touch(index);
+            self.edited(index);
         }
     }
 
@@ -446,7 +464,7 @@ impl Editor {
         attach_feet(skeleton, rig, &mut pose);
         let key =
             self.clips[index].insert_key(Keyframe::from_pose(time, &pose, skeleton, leg_length));
-        self.touch(index);
+        self.edited(index);
         Some(key)
     }
 
@@ -490,14 +508,14 @@ impl Editor {
     pub fn delete_key(&mut self, key: usize) {
         let Some(index) = self.active else { return };
         if self.clips[index].remove_key(key) {
-            self.touch(index);
+            self.edited(index);
         }
     }
 
     pub fn move_key(&mut self, key: usize, time: f32) -> Option<usize> {
         let index = self.active?;
         let moved = self.clips[index].move_key(key, time);
-        self.touch(index);
+        self.edited(index);
         Some(moved)
     }
 

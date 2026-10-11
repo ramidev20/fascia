@@ -5,11 +5,13 @@ mod animation;
 mod bundle;
 mod camera;
 mod editor;
+mod evaluate;
 mod exchange;
 mod gpu;
 mod keyframe;
 mod markdown;
 mod mesh;
+mod planner;
 mod pose;
 mod rig;
 mod scene;
@@ -18,6 +20,7 @@ mod skeleton;
 mod skinned_mesh;
 mod ui;
 mod viewport;
+mod windows;
 
 use ai_panel::{AiAction, AiPanel};
 use animation::AnimationState;
@@ -79,6 +82,8 @@ struct AppState {
     mcp_settings: McpSettings,
     mcp_error: Option<String>,
     mcp_calls: Vec<ui::McpCall>,
+    /// The floating tool windows and dialogs.
+    windows: windows::Windows,
     /// A short message about the last import or export.
     notice: Option<(String, Instant)>,
 
@@ -135,6 +140,7 @@ impl AppState {
             mcp_settings: McpSettings::load(),
             mcp_error: None,
             mcp_calls: Vec::new(),
+            windows: windows::Windows::default(),
             notice: None,
             last_frame: Instant::now(),
             smoothed_frame_seconds: 1.0 / 60.0,
@@ -165,11 +171,18 @@ impl AppState {
         let requests: Vec<_> = server.requests.try_iter().collect();
         for request in requests {
             let tool = request.command.tool_name();
+            let started = Instant::now();
             let result = ai_host::execute(self, &request.command);
             self.mcp_calls.push(ui::McpCall {
                 tool,
                 ok: result.is_ok(),
                 at: Instant::now(),
+                input: abbreviate(&format!("{:#?}", request.command)),
+                result: abbreviate(&match &result {
+                    Ok(value) => serde_json::to_string_pretty(value).unwrap_or_default(),
+                    Err(error) => error.clone(),
+                }),
+                millis: started.elapsed().as_secs_f32() * 1000.0,
             });
             if self.mcp_calls.len() > MCP_LOG {
                 self.mcp_calls.remove(0);
@@ -266,6 +279,31 @@ impl AppState {
                     _ => "Couldn't find this program or a folder to save the extension in".into(),
                 };
                 self.notify(message);
+                return;
+            }
+            ui::McpAction::AddToClaudeCode => {
+                let message = add_to_claude_code(self.mcp_settings.port);
+                self.notify(message);
+                return;
+            }
+            ui::McpAction::WriteProjectConfig => {
+                if let Some(folder) = rfd::FileDialog::new()
+                    .set_title("Choose the project folder to connect to Fascia")
+                    .pick_folder()
+                {
+                    let message = match write_project_config(&folder, self.mcp_settings.port) {
+                        Ok(path) => format!(
+                            "Wrote {}: Claude Code will offer Fascia's tools when it opens that project",
+                            path.display()
+                        ),
+                        Err(error) => format!("Couldn't write .mcp.json: {error}"),
+                    };
+                    self.notify(message);
+                }
+                return;
+            }
+            ui::McpAction::ClearLog => {
+                self.mcp_calls.clear();
                 return;
             }
             ui::McpAction::OpenClaudeConfigFolder => {
@@ -462,6 +500,7 @@ impl AppState {
             },
             notice: self.notice.as_ref().map(|(text, _)| text.as_str()),
             file_action: None,
+            windows: &mut self.windows,
         };
         let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             outcome = ui::draw_editor_ui(ui, &mut context);
@@ -489,6 +528,15 @@ impl AppState {
         }
         if let Some(action) = outcome.mcp.take() {
             self.handle_mcp_action(action);
+        }
+        if let Some(request) = outcome.plan.take() {
+            let result = ai_host::execute(self, &fascia_ai::Command::PlanAnimation(request));
+            if let Ok(value) = &result {
+                if let Some(revision) = value["revision"].as_u64() {
+                    self.windows.draft.revision = Some(revision as u32);
+                }
+            }
+            self.windows.plan_result = Some(result);
         }
         self.editor.autosave();
 
@@ -759,4 +807,71 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App::default();
     event_loop.run_app(&mut app).expect("event loop error");
+}
+
+/// `text` cut to a size worth showing in the MCP activity window.
+fn abbreviate(text: &str) -> String {
+    const LIMIT: usize = 4000;
+    match text.char_indices().nth(LIMIT) {
+        Some((cut, _)) => format!(
+            "{}\n... ({} more characters)",
+            &text[..cut],
+            text.len() - cut
+        ),
+        None => text.to_string(),
+    }
+}
+
+/// Registers Fascia with Claude Code for this user by running Claude
+/// Code's own `claude mcp add`; returns what to tell the user.
+fn add_to_claude_code(port: u16) -> String {
+    let args = bundle::claude_code_add_args(port);
+    // On Windows the CLI is usually a `claude.cmd` shim, which only the
+    // shell resolves.
+    let output = if cfg!(target_os = "windows") {
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("claude")
+            .args(&args)
+            .output()
+    } else {
+        std::process::Command::new("claude").args(&args).output()
+    };
+    match output {
+        Ok(output) if output.status.success() => {
+            "Added Fascia to Claude Code. Start a new Claude Code session and ask it to animate in Fascia.".into()
+        }
+        Ok(output) => {
+            let said = String::from_utf8_lossy(&output.stderr);
+            let said = if said.trim().is_empty() {
+                String::from_utf8_lossy(&output.stdout).into_owned()
+            } else {
+                said.into_owned()
+            };
+            if said.contains("already exists") {
+                "Fascia is already registered with Claude Code.".into()
+            } else if said.contains("not recognized") || said.contains("not found") {
+                "Claude Code's `claude` command wasn't found. Install Claude Code, or copy the command from Settings > Claude & MCP.".into()
+            } else {
+                format!("claude mcp add failed: {}", said.trim())
+            }
+        }
+        Err(error) => format!(
+            "Couldn't run Claude Code ({error}). Install it, or copy the command from Settings > Claude & MCP."
+        ),
+    }
+}
+
+/// Adds Fascia to the `.mcp.json` in `folder`, keeping whatever else is
+/// there; returns the file's path.
+fn write_project_config(folder: &std::path::Path, port: u16) -> Result<std::path::PathBuf, String> {
+    let path = folder.join(".mcp.json");
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    let text = bundle::merge_project_config(existing.as_deref(), port)?;
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(path)
 }

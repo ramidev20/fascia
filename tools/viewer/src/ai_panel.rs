@@ -1093,6 +1093,10 @@ fn tool_title(name: &str) -> &str {
         "set_keyframe" => "Set key",
         "delete_keyframe" => "Delete key",
         "inspect_clip" => "Inspect clip",
+        "plan_animation" => "Plan animation",
+        "evaluate_animation" => "Evaluate motion",
+        "export_clip" => "Export",
+        "import_animation" => "Import",
         other => other,
     }
 }

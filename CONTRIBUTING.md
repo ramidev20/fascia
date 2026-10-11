@@ -14,8 +14,9 @@ cargo test --workspace                 # every test
 ## Where things live
 
 - `ai/` — the model-agnostic AI layer: the tool catalogue and its
-  validation, provider adapters, OpenRouter sign-in, and the agent loop.
-  It knows nothing about rendering; a new tool starts here.
+  validation, the animation plan language, provider adapters, OpenRouter
+  sign-in, and the agent loop. It knows nothing about rendering; a new
+  tool or plan action starts here.
 - `tools/viewer/` — the app. Character loading and skinning, the built-in
   procedural clips, the keyframe editor, the viewport, the editor UI, and
   the AI host that applies tool calls to the scene. See
@@ -25,6 +26,9 @@ cargo test --workspace                 # every test
 
 - Posing changes should come with tests in the style of `editor.rs`'s:
   measure joint positions, don't eyeball them.
+- A new plan action needs its type in `ai/src/plan.rs` and its motion in
+  `tools/viewer/src/planner.rs`, and should pass `evaluate.rs`'s checks
+  (see the planner's tests).
 - New UI text may only use symbols egui's bundled fonts can draw; the
   `every_symbol_in_the_ui_is_in_the_bundled_fonts` test enforces it.
 - Run `cargo fmt` and `cargo clippy --workspace --all-targets -- -D warnings`

@@ -7,7 +7,7 @@ use crate::rig::Rig;
 use glam::{Quat, Vec3};
 
 /// Keyframes as `(seconds, value)` in time order, sampled by `sample_keys`.
-type Track = &'static [(f32, f32)];
+type Track<'a> = &'a [(f32, f32)];
 
 /// A movement that isn't a gait — a jump, a fall — so it can't be generated
 /// from a stride. It's keyed by hand against the clock instead, one track
@@ -17,52 +17,52 @@ type Track = &'static [(f32, f32)];
 /// head, arms), and they resolve through the same IK, so a planted foot
 /// stays put on the floor while the body moves over it and a foot in the
 /// air hangs from its own leg.
-pub struct Action {
+pub struct Action<'a> {
     /// Pelvis height, and shift forward and to the right, in leg lengths.
     /// A planted foot caps the height at what its leg can reach, so keys
     /// can't pull a foot off the floor by accident.
-    rise: Track,
-    shift: Track,
-    sway: Track,
+    pub(crate) rise: Track<'a>,
+    pub(crate) shift: Track<'a>,
+    pub(crate) sway: Track<'a>,
     /// Pelvis tip forward, turn (left hip forward), and list (right hip
     /// down), radians.
-    tilt: Track,
-    turn: Track,
-    list: Track,
+    pub(crate) tilt: Track<'a>,
+    pub(crate) turn: Track<'a>,
+    pub(crate) list: Track<'a>,
     /// Chest lean forward of vertical, twist (left shoulder forward) and
     /// side bend (right shoulder down), radians.
-    lean: Track,
-    twist: Track,
-    bend: Track,
+    pub(crate) lean: Track<'a>,
+    pub(crate) twist: Track<'a>,
+    pub(crate) bend: Track<'a>,
     /// Head pitch forward of a level gaze, radians.
-    nod: Track,
+    pub(crate) nod: Track<'a>,
     /// Per leg, `[left, right]`: where the foot sets down, forward of
     /// standing and above the floor, in leg lengths...
-    step: [Track; 2],
-    lift: [Track; 2],
+    pub(crate) step: [Track<'a>; 2],
+    pub(crate) lift: [Track<'a>; 2],
     /// ...its angle to the floor, positive toes-up (see `Gait::pitch`)...
-    pitch: [Track; 2],
+    pub(crate) pitch: [Track<'a>; 2],
     /// ...whether it's planted (1, the default) or free (0)...
-    plant: [Track; 2],
+    pub(crate) plant: [Track<'a>; 2],
     /// ...and how far a free leg folds, as a fraction of its reach.
-    tuck: [Track; 2],
+    pub(crate) tuck: [Track<'a>; 2],
     /// Per arm, `[left, right]`: swing forward of hanging, and raise out to
     /// the side, radians. Both are measured in the world rather than
     /// against the chest, so a hanging arm keeps hanging however the body
     /// tips.
-    swing: [Track; 2],
-    raise: [Track; 2],
+    pub(crate) swing: [Track<'a>; 2],
+    pub(crate) raise: [Track<'a>; 2],
     /// Elbow flexion on top of the bind pose's ~30°, and wrist flexion.
-    elbow: [Track; 2],
-    wrist: [Track; 2],
+    pub(crate) elbow: [Track<'a>; 2],
+    pub(crate) wrist: [Track<'a>; 2],
     /// How firmly the hand braces on the floor, 0 (the default) to 1: at 1
     /// the wrist is pinned at palm height right below where the arm keys
     /// put it, whatever this character's proportions (see `Frame::brace`).
-    brace: [Track; 2],
+    pub(crate) brace: [Track<'a>; 2],
 }
 
-impl Action {
-    pub fn for_clip(clip: AnimationClip) -> Option<&'static Action> {
+impl Action<'static> {
+    pub fn for_clip(clip: AnimationClip) -> Option<&'static Action<'static>> {
         match clip {
             AnimationClip::Jump => Some(&JUMP),
             AnimationClip::Fall => Some(&FALL),
@@ -187,14 +187,14 @@ pub fn action_frame(rig: &Rig, action: &Action, time: f32, period: Option<f32>) 
 /// Wrist joint height above the floor with the hand flat on it, in leg
 /// lengths: how far the joint sits above the heel of the palm and the
 /// fingertips, which the relaxed hand rests on.
-const PALM_HEIGHT: f32 = 0.037;
+pub(crate) const PALM_HEIGHT: f32 = 0.037;
 
-const fn both(track: Track) -> [Track; 2] {
+const fn both(track: Track<'_>) -> [Track<'_>; 2] {
     [track, track]
 }
 
 /// Every control at rest: standing, arms hanging.
-const REST: Action = Action {
+pub(crate) const REST: Action<'static> = Action {
     rise: &[],
     shift: &[],
     sway: &[],
@@ -224,7 +224,7 @@ const REST: Action = Action {
 /// The flight keys follow a ballistic arc — 0.35 leg lengths of rise over
 /// 0.5 s, about 1 g at human scale — so the hang time reads as real weight
 /// rather than a float.
-const JUMP: Action = Action {
+pub(crate) const JUMP: Action<'static> = Action {
     rise: &[
         (0.0, -0.01),
         (0.1, -0.03),
@@ -340,7 +340,7 @@ const JUMP: Action = Action {
 /// passes through. Hips held off the floor, legs pedalling for footing,
 /// arms up and out wheeling for balance, chest open and the head down
 /// looking for the ground.
-const FALL: Action = Action {
+pub(crate) const FALL: Action<'static> = Action {
     rise: &[(0.0, 0.3), (0.5, 0.33)],
     tilt: &[(0.0, -0.08)],
     lean: &[(0.0, -0.12), (0.5, -0.05)],
@@ -361,7 +361,7 @@ const FALL: Action = Action {
 /// fly up, two stumbling steps backward can't catch up with the hips, the
 /// knees give, and the body sits down hard — then settles propped on its
 /// hands behind it.
-const PUSHED: Action = Action {
+pub(crate) const PUSHED: Action<'static> = Action {
     rise: &[
         (0.0, -0.01),
         (0.1, -0.02),
@@ -555,7 +555,7 @@ mod tests {
     use super::*;
     use crate::skinned_mesh::test_characters;
 
-    fn actions() -> impl Iterator<Item = (AnimationClip, &'static Action)> {
+    fn actions() -> impl Iterator<Item = (AnimationClip, &'static Action<'static>)> {
         AnimationClip::ALL
             .into_iter()
             .filter_map(|clip| Some((clip, Action::for_clip(clip)?)))
@@ -563,7 +563,7 @@ mod tests {
 
     /// Every track of `action`, named, with the range its values must stay
     /// in.
-    fn tracks(action: &Action) -> Vec<(String, Track, std::ops::RangeInclusive<f32>)> {
+    fn tracks<'a>(action: &Action<'a>) -> Vec<(String, Track<'a>, std::ops::RangeInclusive<f32>)> {
         let any = f32::MIN..=f32::MAX;
         let mut all = vec![
             ("rise".to_string(), action.rise, any.clone()),

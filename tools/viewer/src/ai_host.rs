@@ -5,15 +5,16 @@
 use crate::animation::AnimationClip;
 use crate::editor::{find_joint, EditorSnapshot};
 use crate::exchange::{self, Source};
-use crate::keyframe::{is_poseable, joint_label, CustomClip, EXTENSION};
+use crate::keyframe::{is_poseable, joint_label, ClipPlan, CustomClip, EXTENSION};
 use crate::scene::{self, Figure};
 use crate::skeleton::JointPose;
 use crate::ui::{self, Character, UiState};
 use crate::AppState;
 use fascia_ai::tools::{
-    names_match, CharacterKind, DisplayMode, ExportFormat, KeyframeEdit, ViewEdit, ViewPreset,
+    names_match, CharacterKind, DisplayMode, ExportFormat, KeyframeEdit, PlanRequest, ViewEdit,
+    ViewPreset,
 };
-use fascia_ai::Command;
+use fascia_ai::{AnimationPlan, Command};
 use glam::{EulerRot, Quat, Vec3};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -76,7 +77,12 @@ impl Snapshot {
 pub fn mutates(name: &str) -> bool {
     !matches!(
         name,
-        "inspect_scene" | "list_animations" | "list_joints" | "inspect_clip" | "export_clip"
+        "inspect_scene"
+            | "list_animations"
+            | "list_joints"
+            | "inspect_clip"
+            | "export_clip"
+            | "evaluate_animation"
     )
 }
 
@@ -288,7 +294,141 @@ pub fn execute(app: &mut AppState, command: &Command) -> Result<Value, String> {
                 json!({ "imported": names, "editing": app.editor.active.map(|i| clip_summary(app, i)) }),
             )
         }
+        Command::PlanAnimation(request) => plan_animation(app, request),
+        Command::EvaluateAnimation { clip } => evaluate_clip(app, clip.as_deref()),
     }
+}
+
+/// Compiles a plan into a clip, evaluates it, and — unless only asked to
+/// validate — adds it, or revises the plan clip of the same name.
+fn plan_animation(app: &mut AppState, request: &PlanRequest) -> Result<Value, String> {
+    let plan = &request.plan;
+    let (mut clip, notes, report) = {
+        let character = app.active_character();
+        let (skeleton, rig) = (&character.skeleton, &character.rig);
+        let (clip, notes) = crate::planner::compile(plan, skeleton, rig);
+        let metres = character.figure().scale(app.ui_state.body_height);
+        let baked = exchange::bake(&Source::Custom(&clip), skeleton, rig);
+        let report = crate::evaluate::evaluate(&baked, skeleton, rig, metres);
+        (clip, notes, report)
+    };
+    let timeline: Vec<Value> = plan
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(index, action)| {
+            json!({
+                "index": index,
+                "type": action.kind.type_name(),
+                "start_s": r(action.start),
+                "end_s": r(action.end()),
+                "drives": action.kind.channels().iter().map(|c| c.label()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let mut result = json!({
+        "timeline": timeline,
+        "duration_s": r(plan.duration),
+        "looping": plan.looping,
+        "keys": clip.keys.len(),
+        "evaluation": report.to_json(Some(plan)),
+    });
+    if !notes.is_empty() {
+        result["notes"] = json!(notes);
+    }
+    if request.validate_only {
+        result["validated_only"] = json!(
+            "Nothing was created or changed. Call again without validate_only to make the clip."
+        );
+        return Ok(result);
+    }
+
+    let existing = app.editor.find_clip(&plan.name);
+    let revision = match existing.map(|index| &app.editor.clips[index]) {
+        None => 1,
+        Some(old) => match &old.plan {
+            Some(old_plan) if !old_plan.keys_edited || request.replace => match request.revision {
+                Some(expected) if expected != old_plan.revision => {
+                    return Err(format!(
+                        "clip {:?} is at revision {}, not {expected}: it has changed since you \
+                         read it. Call inspect_clip and revise its current plan.",
+                        old.name, old_plan.revision
+                    ))
+                }
+                _ => old_plan.revision + 1,
+            },
+            Some(_) => {
+                return Err(format!(
+                    "clip {:?} has keys edited by hand since its plan made them; revising the \
+                     plan would overwrite that work. Pass replace=true to overwrite it, or use a \
+                     new name.",
+                    old.name
+                ))
+            }
+            None if request.replace => 1,
+            None => {
+                return Err(format!(
+                    "a clip named {:?} already exists and wasn't made from a plan; pass \
+                     replace=true to overwrite it, or use a new name.",
+                    old.name
+                ))
+            }
+        },
+    };
+    clip.plan = Some(ClipPlan {
+        spec: plan.to_json(),
+        revision,
+        keys_edited: false,
+    });
+    let index = match existing {
+        Some(index) => {
+            app.editor.replace_clip(index, clip);
+            index
+        }
+        None => app.editor.add_clip(clip),
+    };
+    result["clip"] = clip_summary(app, index);
+    result["revision"] = json!(revision);
+    Ok(result)
+}
+
+/// The clip a tool call names: a built-in by name, a custom clip by name,
+/// or (with no name) whatever is playing.
+fn resolve_source<'a>(app: &'a AppState, clip: Option<&str>) -> Result<Source<'a>, String> {
+    let custom_index = match clip {
+        Some(name) if builtin(name).is_some() => None,
+        Some(name) => Some(
+            app.editor
+                .find_clip(name)
+                .ok_or_else(|| unknown_clip(app, name))?,
+        ),
+        None => app.editor.active,
+    };
+    Ok(match custom_index {
+        Some(index) => Source::Custom(&app.editor.clips[index]),
+        None => Source::Builtin(clip.and_then(builtin).unwrap_or(app.animation.clip)),
+    })
+}
+
+/// The plan a custom clip was made from, if it has one that still reads.
+fn clip_plan(clip: &CustomClip) -> Option<AnimationPlan> {
+    AnimationPlan::from_json(&clip.plan.as_ref()?.spec).ok()
+}
+
+fn evaluate_clip(app: &AppState, clip: Option<&str>) -> Result<Value, String> {
+    let source = resolve_source(app, clip)?;
+    let character = app.active_character();
+    let (skeleton, rig) = (&character.skeleton, &character.rig);
+    let metres = character.figure().scale(app.ui_state.body_height);
+    let baked = exchange::bake(&source, skeleton, rig);
+    let report = crate::evaluate::evaluate(&baked, skeleton, rig, metres);
+    let (name, plan) = match &source {
+        Source::Custom(clip) => (clip.name.clone(), clip_plan(clip)),
+        Source::Builtin(clip) => (clip.label().to_string(), None),
+    };
+    let mut result = report.to_json(plan.as_ref());
+    result["clip"] = json!(name);
+    Ok(result)
 }
 
 /// A file name for an export: the folders stripped (exports only go in the
@@ -335,20 +475,7 @@ pub fn export_bytes(
 ) -> Result<(String, Vec<u8>), String> {
     let character = app.active_character();
     let (skeleton, rig) = (&character.skeleton, &character.rig);
-    let custom_index = match clip {
-        Some(name) if builtin(name).is_some() => None,
-        Some(name) => Some(
-            app.editor
-                .find_clip(name)
-                .ok_or_else(|| unknown_clip(app, name))?,
-        ),
-        None => app.editor.active,
-    };
-    let builtin_clip = clip.and_then(builtin).unwrap_or(app.animation.clip);
-    let source = match custom_index {
-        Some(index) => Source::Custom(&app.editor.clips[index]),
-        None => Source::Builtin(builtin_clip),
-    };
+    let source = resolve_source(app, clip)?;
     let name = match &source {
         Source::Custom(clip) => clip.name.clone(),
         Source::Builtin(clip) => clip.label().to_string(),
@@ -577,10 +704,10 @@ fn inspect_scene(app: &AppState) -> Value {
             .map(|j| joint_label(&figure(app).skeleton.joints[j].name)),
         "view": view_state(&app.ui_state),
         "not_supported_yet": [
-            "physics or simulation",
-            "scene props such as boxes or platforms",
-            "IK targets in custom clips (turn joints directly)",
-            "exporting animation",
+            "physics simulation",
+            "scene props or objects to pick up or interact with",
+            "turning or travelling: everything is animated in place, facing the front",
+            "importing animation made for other skeletons (retargeting)",
         ],
     })
 }
@@ -708,6 +835,7 @@ fn clip_summary(app: &AppState, index: usize) -> Value {
         "looping": clip.looping,
         "key_times_s": clip.keys.iter().map(|k| r(k.time)).collect::<Vec<_>>(),
         "editing": app.editor.active == Some(index),
+        "plan_revision": clip.plan.as_ref().map(|plan| plan.revision),
     })
 }
 
@@ -736,12 +864,22 @@ fn inspect_clip(app: &AppState, index: usize) -> Value {
             json!({ "time_s": r(key.time), "rotation_from_rest_deg": joints, "pelvis_offset_m": pelvis })
         })
         .collect();
-    json!({
+    let mut result = json!({
         "name": clip.name,
         "duration_s": r(clip.duration),
         "looping": clip.looping,
         "keys": keys,
-    })
+    });
+    if let Some(plan) = &clip.plan {
+        result["plan"] = plan.spec.clone();
+        result["plan_revision"] = json!(plan.revision);
+        result["keys_edited_since_plan"] = json!(plan.keys_edited);
+        result["to_revise"] = json!(
+            "Edit this plan (change only what was asked) and send it back with plan_animation \
+             under the same name and this revision."
+        );
+    }
+    result
 }
 
 #[cfg(test)]
@@ -752,6 +890,8 @@ mod tests {
     fn mutating_tools_are_recognised() {
         assert!(mutates("set_keyframe"));
         assert!(mutates("create_clip"));
+        assert!(mutates("plan_animation"));
+        assert!(!mutates("evaluate_animation"));
         assert!(!mutates("list_joints"));
         assert!(!mutates("inspect_clip"));
     }
