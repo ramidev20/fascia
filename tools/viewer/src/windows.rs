@@ -800,6 +800,14 @@ const TEMPLATES: &[(&str, &str)] = &[
         "Knocked down",
         r#"[{"type":"idle","duration":0.5},{"type":"pushed"}]"#,
     ),
+    (
+        "Stumble while running",
+        r#"[{"type":"sprint","duration":4},{"type":"stumble","severity":0.8,"start":1.5},{"type":"look","direction":"left","degrees":70,"start":0.6,"duration":0.8}]"#,
+    ),
+    (
+        "Trip and run on",
+        r#"[{"type":"sprint","duration":2.5},{"type":"look","direction":"left","degrees":70,"start":1.2,"duration":0.8},{"type":"trip","duration":2.5},{"type":"look","direction":"left","degrees":75,"start":3.2,"duration":1},{"type":"sprint","duration":3}]"#,
+    ),
 ];
 
 fn default_parameters(kind: &str) -> Map<String, Value> {
@@ -812,6 +820,7 @@ fn default_parameters(kind: &str) -> Map<String, Value> {
         "look" => json!({ "direction": "left", "degrees": 50.0 }),
         "nod" | "shake_head" => json!({ "cycles": 2.0 }),
         "lean" => json!({ "forward_deg": 20.0, "side_deg": 0.0, "twist_deg": 0.0 }),
+        "stumble" => json!({ "severity": 0.7 }),
         _ => json!({}),
     };
     value.as_object().cloned().unwrap_or_default()
@@ -821,7 +830,7 @@ fn default_parameters(kind: &str) -> Map<String, Value> {
 /// has a natural length.
 fn default_duration(kind: &str) -> Option<f32> {
     match kind {
-        "jump" | "pushed" | "wave" | "nod" | "shake_head" => None,
+        "jump" | "pushed" | "trip" | "stumble" | "wave" | "nod" | "shake_head" => None,
         "fall" => Some(1.0),
         "idle" => Some(1.0),
         _ => Some(1.5),
@@ -1316,6 +1325,7 @@ fn parameter_widget(
         "forward_deg" => plan::LEAN_FORWARD_DEGREES,
         "side_deg" => plan::LEAN_SIDE_DEGREES,
         "twist_deg" => plan::LEAN_TWIST_DEGREES,
+        "severity" => plan::STUMBLE_SEVERITY,
         _ => 0.0..=100.0,
     };
     let mut value = parameters[key].as_f64().unwrap_or(*range.start() as f64) as f32;

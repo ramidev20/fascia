@@ -41,6 +41,7 @@ pub const LOOK_DEGREES: RangeInclusive<f32> = 5.0..=80.0;
 pub const LEAN_FORWARD_DEGREES: RangeInclusive<f32> = -30.0..=60.0;
 pub const LEAN_SIDE_DEGREES: RangeInclusive<f32> = -40.0..=40.0;
 pub const LEAN_TWIST_DEGREES: RangeInclusive<f32> = -70.0..=70.0;
+pub const STUMBLE_SEVERITY: RangeInclusive<f32> = 0.2..=1.0;
 
 /// How long one jump takes, in seconds. The viewer's runtime jump runs this
 /// long (a test there checks it), so a plan can't squeeze one shorter.
@@ -48,6 +49,11 @@ pub const JUMP_SECONDS: f32 = 1.9;
 /// How long being pushed over takes, from the shove to sitting propped on
 /// the hands.
 pub const PUSHED_SECONDS: f32 = 1.6;
+/// How long tripping takes, from the foot catching to driving off it again;
+/// a longer trip stays down on the hands for the difference.
+pub const TRIP_SECONDS: f32 = 2.0;
+/// How long a stumble takes when the plan doesn't say.
+pub const STUMBLE_SECONDS: f32 = 1.2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GaitKind {
@@ -121,6 +127,15 @@ pub enum ActionKind {
     Fall,
     /// Shoved in the chest: stumbles back and sits down hard.
     Pushed,
+    /// Trips mid-stride, pitches forward onto both hands, and scrambles back
+    /// up driving forward, ready to run on.
+    Trip,
+    /// Catches a foot mid-stride and recovers without going down: the body
+    /// lurches forward and dips, the arms fly out, and whatever the legs
+    /// are doing carries on underneath. `severity` 0..1.
+    Stumble {
+        severity: f32,
+    },
     Wave {
         hand: Hand,
         cycles: f32,
@@ -202,6 +217,8 @@ impl ActionKind {
             ActionKind::Jump { .. } => "jump",
             ActionKind::Fall => "fall",
             ActionKind::Pushed => "pushed",
+            ActionKind::Trip => "trip",
+            ActionKind::Stumble { .. } => "stumble",
             ActionKind::Wave { .. } => "wave",
             ActionKind::Reach { .. } => "reach",
             ActionKind::HandsOnHips => "hands_on_hips",
@@ -227,6 +244,19 @@ impl ActionKind {
                 Channel::LeftArm,
                 Channel::RightArm,
             ],
+            // Going down and getting up takes the legs, the chest and both
+            // arms, but leaves the head free to look back at what tripped
+            // it, or what's chasing it.
+            ActionKind::Trip => vec![
+                Channel::Body,
+                Channel::Torso,
+                Channel::LeftArm,
+                Channel::RightArm,
+            ],
+            // Rides on top of whatever the body is doing, typically a run.
+            ActionKind::Stumble { .. } => {
+                vec![Channel::Torso, Channel::LeftArm, Channel::RightArm]
+            }
             ActionKind::Wave { hand, .. } | ActionKind::Reach { hand, .. } => arms(*hand),
             ActionKind::HandsOnHips => vec![Channel::LeftArm, Channel::RightArm],
             ActionKind::Look { .. } | ActionKind::Nod { .. } | ActionKind::ShakeHead { .. } => {
@@ -242,6 +272,8 @@ impl ActionKind {
         match self {
             ActionKind::Jump { count, .. } => Some(*count as f32 * JUMP_SECONDS),
             ActionKind::Pushed => Some(PUSHED_SECONDS + 1.0),
+            ActionKind::Trip => Some(TRIP_SECONDS),
+            ActionKind::Stumble { .. } => Some(STUMBLE_SECONDS),
             ActionKind::Wave { cycles, .. } => Some(0.7 + 0.6 * cycles),
             ActionKind::Nod { cycles } => Some(0.6 * cycles),
             ActionKind::ShakeHead { cycles } => Some(0.7 * cycles),
@@ -253,6 +285,8 @@ impl ActionKind {
     fn min_seconds(&self) -> f32 {
         match self {
             ActionKind::Jump { count, .. } => *count as f32 * JUMP_SECONDS,
+            ActionKind::Trip => TRIP_SECONDS,
+            ActionKind::Stumble { .. } => 0.8,
             ActionKind::Wave { cycles, .. } => 0.6 + 0.3 * cycles,
             ActionKind::Nod { cycles } | ActionKind::ShakeHead { cycles } => 0.35 * cycles,
             ActionKind::Crouch { .. }
@@ -274,7 +308,10 @@ impl ActionKind {
             ActionKind::Gait { speed, .. } => json!({ "speed": speed }),
             ActionKind::Crouch { depth } => json!({ "depth": depth }),
             ActionKind::Jump { count, height } => json!({ "count": count, "height": height }),
-            ActionKind::Fall | ActionKind::Pushed | ActionKind::HandsOnHips => json!({}),
+            ActionKind::Fall | ActionKind::Pushed | ActionKind::Trip | ActionKind::HandsOnHips => {
+                json!({})
+            }
+            ActionKind::Stumble { severity } => json!({ "severity": severity }),
             ActionKind::Wave { hand, cycles } => {
                 json!({ "hand": name_of(HANDS, *hand), "cycles": cycles })
             }
@@ -384,6 +421,14 @@ pub const ACTION_TYPES: &[(&str, &str)] = &[
         "pushed",
         "shoved in the chest, stumbles back and sits down hard; drives the whole body",
     ),
+    (
+        "trip",
+        "trip mid-stride, fall forward onto both hands and scramble back up driving forward, 2 s          (a longer duration stays down longer); runs straight on from a gait and into the next          one without stopping, so put it between two runs or sprints; the head stays free for a look",
+    ),
+    (
+        "stumble",
+        "catch a foot and recover without falling: lurch and dip forward, arms flung out, while          the gait keeps going underneath; layer it over a run or sprint with `start` (severity)",
+    ),
     ("wave", "wave a hand overhead (hand, cycles)"),
     (
         "reach",
@@ -441,7 +486,7 @@ pub fn action_schema() -> Value {
                 &START_SECONDS,
             ),
             "duration": number(
-                "Seconds. Required except for jump, pushed, wave, nod and shake_head, which have natural lengths.",
+                "Seconds. Required except for jump, pushed, trip, stumble, wave, nod and shake_head, which have natural lengths.",
                 &ACTION_SECONDS,
             ),
             "speed": number("walk/run/sprint/crouch_walk: cadence multiplier, 1 = normal.", &GAIT_SPEED),
@@ -464,6 +509,7 @@ pub fn action_schema() -> Value {
             "forward_deg": number("lean: bend forward (+) or back (-).", &LEAN_FORWARD_DEGREES),
             "side_deg": number("lean: bend toward the character's right (+) or left (-).", &LEAN_SIDE_DEGREES),
             "twist_deg": number("lean: turn the shoulders to the character's left (+) or right (-).", &LEAN_TWIST_DEGREES),
+            "severity": number("stumble: 0.2 a slight catch to 1 nearly going down. Default 0.7.", &STUMBLE_SEVERITY),
         },
         "required": ["type"],
         "additionalProperties": false,
@@ -499,6 +545,10 @@ fn parse_kind(args: &mut Args, type_name: &str) -> Result<ActionKind, String> {
         },
         "fall" => ActionKind::Fall,
         "pushed" => ActionKind::Pushed,
+        "trip" => ActionKind::Trip,
+        "stumble" => ActionKind::Stumble {
+            severity: args.f32("severity", &STUMBLE_SEVERITY)?.unwrap_or(0.7),
+        },
         "wave" => ActionKind::Wave {
             hand: hand(args)?,
             cycles: cycles(args, 3.0)?,
@@ -559,6 +609,7 @@ fn parameters_of(type_name: &str) -> &'static [&'static str] {
         "look" => &["direction", "degrees"],
         "nod" | "shake_head" => &["cycles"],
         "lean" => &["forward_deg", "side_deg", "twist_deg"],
+        "stumble" => &["severity"],
         _ => &[],
     }
 }
@@ -952,6 +1003,42 @@ mod tests {
         .unwrap();
         assert_eq!(plan.actions_at(1.5).collect::<Vec<_>>(), vec![0, 1]);
         assert_eq!(plan.actions_at(1.9).collect::<Vec<_>>(), vec![0]);
+    }
+
+    /// A stumble rides on a run, leaving the legs and head to it; a trip
+    /// takes the body but not the head, and holds its natural length unless
+    /// told to stay down longer.
+    #[test]
+    fn stumbles_layer_over_gaits_and_trips_take_the_body() {
+        let (plan, warnings) = plan(json!([
+            { "type": "sprint", "duration": 3 },
+            { "type": "stumble", "severity": 0.9, "start": 1 },
+            { "type": "look", "direction": "left", "start": 1, "duration": 1 },
+            { "type": "trip" },
+            { "type": "look", "direction": "right", "start": 3.5, "duration": 1 },
+            { "type": "trip", "duration": 3 },
+        ]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(plan.actions[1].kind, ActionKind::Stumble { severity: 0.9 });
+        assert_eq!(plan.actions[1].duration, STUMBLE_SECONDS);
+        assert_eq!(plan.actions[3].start, 3.0);
+        assert_eq!(plan.actions[3].duration, TRIP_SECONDS);
+        assert_eq!(plan.actions[5].duration, 3.0);
+
+        let error = super::parse_plan(
+            "T",
+            false,
+            None,
+            &json!([
+                { "type": "trip" },
+                { "type": "lean", "forward_deg": 10, "start": 0.5, "duration": 1 },
+                { "type": "trip", "duration": 1 },
+            ]),
+        )
+        .unwrap_err();
+        assert!(error.contains("both drive the torso"), "{error}");
+        assert!(error.contains("needs at least 2.00 s"), "{error}");
     }
 
     #[test]

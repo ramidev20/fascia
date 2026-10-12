@@ -58,7 +58,9 @@ How to work:
 2. To make a motion, use plan_animation. Prefer the smallest set of actions that does what \
 was asked, make every timing explicit, and use `start` to layer actions on different body \
 parts (wave while walking). Use only the action types and parameters the tool offers; never \
-invent joints, objects or capabilities. If something can't be expressed, say so or ask.
+invent joints, objects or capabilities. If something can't be expressed, say so or ask. A \
+character who nearly falls mid-run gets a stumble layered over the run; one who goes down and \
+keeps running gets a trip between two runs or sprints, never a crouch, which stops the gait first.
 3. Read the evaluation the plan returns. If it flags a real problem, make a targeted change \
 and try again — at most two corrections, then tell the user what's left. Findings that are \
 the point of the motion (airborne during a jump, off balance while being pushed) are fine.

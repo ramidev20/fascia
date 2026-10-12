@@ -523,6 +523,16 @@ impl Frame {
         self.head = head * self.head;
     }
 
+    /// Drops the pelvis `drop` leg lengths and tips it `tilt` radians
+    /// further forward, on top of whatever it's doing. The ankle targets
+    /// stay where they are, so planted feet stay planted and the knees take
+    /// up the difference; the chest, head and arms are world turns and keep
+    /// theirs.
+    pub(crate) fn sink(&mut self, rig: &Rig, drop: f32, tilt: f32) {
+        self.pelvis -= rig.basis.up * drop;
+        self.pelvis_rotation = rig.lean(tilt) * self.pelvis_rotation;
+    }
+
     /// The way the chest faces, its up, and its right, in world space.
     pub(crate) fn chest_axes(&self, rig: &Rig) -> [Vec3; 3] {
         let basis = rig.basis;

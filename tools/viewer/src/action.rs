@@ -550,15 +550,301 @@ pub(crate) const PUSHED: Action<'static> = Action {
     ..REST
 };
 
+/// Where `TRIP` is down on its hands, in seconds: a longer trip holds this
+/// pose for the extra time before getting up.
+pub(crate) const TRIP_DOWN: f32 = 0.95;
+
+/// Tripping in full flight, once, and running on: the right foot catches
+/// behind while the left is swinging through, the left plants long to save
+/// it and can't, the body pitches over it with the arms thrown out, and the
+/// hands slap down with the rear knee nearly on the floor. Then it shoves
+/// off the hands, the rear leg drives through, and two quick running steps
+/// carry it back up to speed, arms pumping — so a gait can take over
+/// without stopping first.
+///
+/// It's animated in place like the gaits: a planted foot either stays put
+/// or runs back with the floor, never against it.
+pub(crate) const TRIP: Action<'static> = Action {
+    rise: &[
+        (0.0, -0.06),
+        (0.15, -0.1),
+        (0.3, -0.18),
+        (0.5, -0.34),
+        (0.7, -0.52),
+        (0.8, -0.67),
+        (0.95, -0.65),
+        (1.15, -0.5),
+        (1.35, -0.3),
+        (1.6, -0.14),
+        (2.0, -0.07),
+    ],
+    shift: &[
+        (0.0, 0.0),
+        (0.3, 0.1),
+        (0.7, 0.2),
+        (0.95, 0.22),
+        (1.35, 0.24),
+        (1.7, 0.14),
+        (2.0, 0.06),
+    ],
+    tilt: &[
+        (0.0, 0.15),
+        (0.3, 0.35),
+        (0.7, 1.15),
+        (0.95, 1.15),
+        (1.35, 0.55),
+        (1.7, 0.18),
+        (2.0, 0.14),
+    ],
+    lean: &[
+        (0.0, 0.3),
+        (0.3, 0.7),
+        (0.5, 0.95),
+        (0.72, 1.6),
+        (0.95, 1.55),
+        (1.2, 1.25),
+        (1.45, 0.65),
+        (1.7, 0.45),
+        (2.0, 0.35),
+    ],
+    twist: &[
+        (0.0, 0.0),
+        (0.3, 0.1),
+        (0.7, -0.05),
+        (1.3, 0.1),
+        (1.7, -0.08),
+        (2.0, 0.0),
+    ],
+    bend: &[(0.0, 0.0), (0.35, 0.1), (0.75, 0.0)],
+    // The head comes up to see where it's falling, and stays up.
+    nod: &[
+        (0.0, 0.0),
+        (0.25, -0.25),
+        (0.7, -0.2),
+        (0.95, -0.05),
+        (1.4, -0.15),
+        (2.0, 0.05),
+    ],
+    step: [
+        &[
+            (0.0, 0.0),
+            (0.12, 0.1),
+            (0.28, 0.4),
+            (1.3, 0.4),
+            (1.5, -0.25),
+            (1.82, 0.32),
+            (2.0, 0.2),
+        ],
+        &[
+            (0.0, -0.25),
+            (0.14, -0.42),
+            (0.55, -0.6),
+            (0.7, -0.75),
+            (1.05, -0.75),
+            (1.35, 0.3),
+            (1.7, -0.05),
+            (1.85, -0.3),
+            (2.0, -0.2),
+        ],
+    ],
+    lift: [
+        &[
+            (0.0, 0.12),
+            (0.12, 0.2),
+            (0.26, 0.02),
+            (0.3, 0.0),
+            (1.3, 0.0),
+            (1.42, 0.18),
+            (1.55, 0.3),
+            (1.75, 0.1),
+            (1.85, 0.0),
+        ],
+        &[
+            (0.0, 0.04),
+            (0.2, 0.07),
+            (0.6, 0.04),
+            (0.7, 0.0),
+            (1.05, 0.0),
+            (1.18, 0.25),
+            (1.3, 0.08),
+            (1.36, 0.0),
+            (1.7, 0.0),
+            (1.82, 0.25),
+            (2.0, 0.3),
+        ],
+    ],
+    pitch: [
+        &[
+            (0.0, -0.3),
+            (0.2, 0.1),
+            (0.3, 0.0),
+            (1.2, 0.0),
+            (1.32, -0.8),
+            (1.5, -1.1),
+            (1.75, -0.2),
+            (1.86, -0.05),
+        ],
+        // Caught, the right foot is dragged up onto its toes, and stays
+        // there while that knee is down.
+        &[
+            (0.0, -0.4),
+            (0.25, -0.7),
+            (0.5, -0.9),
+            (0.7, -1.2),
+            (1.0, -1.2),
+            (1.12, -0.6),
+            (1.3, 0.0),
+            (1.6, 0.0),
+            (1.7, -0.9),
+            (1.85, -1.2),
+            (2.0, -0.6),
+        ],
+    ],
+    plant: [
+        &[
+            (0.0, 0.0),
+            (0.27, 0.0),
+            (0.31, 1.0),
+            (1.3, 1.0),
+            (1.34, 0.0),
+            (1.84, 0.0),
+            (1.88, 1.0),
+        ],
+        &[
+            (0.0, 0.0),
+            (0.66, 0.0),
+            (0.7, 1.0),
+            (1.02, 1.0),
+            (1.06, 0.0),
+            (1.34, 0.0),
+            (1.38, 1.0),
+            (1.66, 1.0),
+            (1.7, 0.0),
+        ],
+    ],
+    tuck: [
+        &[
+            (0.0, 0.15),
+            (0.25, 0.0),
+            (1.35, 0.0),
+            (1.5, 0.4),
+            (1.75, 0.1),
+            (1.85, 0.0),
+        ],
+        &[
+            (0.0, 0.0),
+            (0.35, 0.2),
+            (0.65, 0.1),
+            (0.7, 0.0),
+            (1.05, 0.0),
+            (1.2, 0.35),
+            (1.35, 0.0),
+            (1.7, 0.0),
+            (1.85, 0.45),
+            (2.0, 0.4),
+        ],
+    ],
+    // Both arms fly out in front to break the fall, then pump opposite the
+    // legs again as it runs off.
+    swing: [
+        &[
+            (0.0, 0.6),
+            (0.15, 1.0),
+            (0.35, 1.3),
+            (0.55, 0.8),
+            (0.7, 0.12),
+            (0.95, 0.12),
+            (1.12, 0.35),
+            (1.38, 0.9),
+            (1.85, -0.6),
+            (2.0, -0.2),
+        ],
+        &[
+            (0.0, -0.5),
+            (0.15, 0.6),
+            (0.35, 1.3),
+            (0.55, 0.8),
+            (0.7, 0.12),
+            (0.95, 0.12),
+            (1.12, 0.25),
+            (1.38, -0.6),
+            (1.85, 0.9),
+            (2.0, 0.5),
+        ],
+    ],
+    raise: both(&[
+        (0.0, 0.05),
+        (0.35, 0.35),
+        (0.7, 0.2),
+        (1.1, 0.2),
+        (1.4, 0.08),
+    ]),
+    elbow: both(&[
+        (0.0, 0.9),
+        (0.2, 0.4),
+        (0.4, 0.2),
+        (0.65, 0.1),
+        (0.75, 0.4),
+        (0.95, 0.35),
+        (1.15, 0.6),
+        (1.4, 0.95),
+        (2.0, 0.95),
+    ]),
+    // The hands bend back to land flat and take the weight, then let go.
+    wrist: both(&[
+        (0.0, 0.0),
+        (0.5, 0.0),
+        (0.68, -1.0),
+        (0.75, -1.2),
+        (1.05, -1.2),
+        (1.25, 0.0),
+    ]),
+    brace: both(&[
+        (0.0, 0.0),
+        (0.6, 0.0),
+        (0.72, 1.0),
+        (1.05, 1.0),
+        (1.22, 0.0),
+    ]),
+    ..REST
+};
+
+/// Seconds into `TRIP`'s keys `local` seconds into a trip lasting `hold`
+/// seconds longer than the keys: the extra is spent down on the hands.
+pub(crate) fn trip_time(local: f32, hold: f32) -> f32 {
+    if local < TRIP_DOWN {
+        local
+    } else if local < TRIP_DOWN + hold {
+        TRIP_DOWN
+    } else {
+        local - hold
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::skinned_mesh::test_characters;
 
-    fn actions() -> impl Iterator<Item = (AnimationClip, &'static Action<'static>)> {
+    /// Every keyed action: the built-in clips' and the plan-only ones,
+    /// named, with how long it runs and whether it loops.
+    fn actions() -> impl Iterator<Item = (String, &'static Action<'static>, f32, bool)> {
         AnimationClip::ALL
             .into_iter()
-            .filter_map(|clip| Some((clip, Action::for_clip(clip)?)))
+            .filter_map(|clip| {
+                Some((
+                    format!("{clip:?}"),
+                    Action::for_clip(clip)?,
+                    clip.duration(),
+                    clip.looping(),
+                ))
+            })
+            .chain([(
+                "Trip".to_string(),
+                &TRIP,
+                fascia_ai::plan::TRIP_SECONDS,
+                false,
+            )])
     }
 
     /// Every track of `action`, named, with the range its values must stay
@@ -600,8 +886,7 @@ mod tests {
     /// and weights must stay weights.
     #[test]
     fn keys_are_ordered_and_in_range() {
-        for (clip, action) in actions() {
-            let duration = clip.duration();
+        for (clip, action, duration, looping) in actions() {
             for (name, keys, range) in tracks(action) {
                 for pair in keys.windows(2) {
                     assert!(
@@ -612,7 +897,7 @@ mod tests {
                     );
                 }
                 for &(time, value) in keys {
-                    let in_clip = if clip.looping() {
+                    let in_clip = if looping {
                         (0.0..duration).contains(&time)
                     } else {
                         (0.0..=duration).contains(&time)
@@ -641,9 +926,9 @@ mod tests {
         for (character, rig) in test_characters() {
             let skeleton = &character.skeleton;
             let threshold = rig.leg_length() * 0.01;
-            for (clip, action) in actions() {
-                let period = clip.looping().then(|| clip.duration());
-                let span = clip.duration() * if clip.looping() { 2.0 } else { 1.0 };
+            for (clip, action, duration, looping) in actions() {
+                let period = looping.then_some(duration);
+                let span = duration * if looping { 2.0 } else { 1.0 };
                 let joints = |time: f32| -> Vec<Vec3> {
                     let pose = action_frame(&rig, action, time, period).resolve(&rig);
                     skeleton

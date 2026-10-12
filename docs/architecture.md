@@ -17,7 +17,8 @@
   - **`plan.rs`** is the animation plan language: what a model writes
     when it wants a whole motion rather than keys. A plan is a short
     timeline of *semantic* actions (gaits, crouch, jump, fall, pushed,
-    wave, reach, hands on hips, look, nod, shake head, lean), each with a
+    trip, stumble, wave, reach, hands on hips, look, nod, shake head,
+    lean), each with a
     duration and a few parameters, never a pose per frame. Parsing clamps
     every number into the range the runtime supports (with a warning, as
     `tools.rs` does) and places actions on the timeline: an action with no
@@ -188,7 +189,7 @@ corrections.
   built-in clips are made of, so planted feet stay planted and limbs bend
   the right way:
   - The **body** (pelvis and legs) is a sequence of segments, one per
-    gait, crouch, jump, fall or push, with standing filling the gaps
+    gait, crouch, jump, fall, push or trip, with standing filling the gaps
     (except after being pushed, which holds on the floor as the built-in
     clip does). Gaits come from `gait_frame`, the rest from `action_frame`;
     `Action` borrows its tracks, so a crouch of a given depth or a jump of
@@ -202,6 +203,15 @@ corrections.
     own cadence, then each foot takes one last zero-length step. Other body
     changes ease out the offset from the pose being left (inertial
     blending), over longer for a bigger change of pelvis height.
+  - A **trip** is the exception: the gait runs straight into it with no
+    stop, over a short blend (`TRIP_BLEND_SECONDS`), because not stopping
+    is what a trip is. `action::TRIP` is keyed like `PUSHED` — the foot
+    hooks, the other plants long, the body pitches over it onto both hands
+    (`brace`) with the rear knee nearly down, then shoves off into two
+    running strides — and the gait after it blends up from those. A trip
+    longer than `TRIP_SECONDS` spends the extra down on its hands
+    (`action::trip_time`). It leaves the head channel free, so a plan can
+    have it look back while it's down.
   - **Gestures** layer on top for the channel they drive: a lean turns the
     chest (and most of the head), a look, nod or shake turns the head, and
     a reach, wave or hands-on-hips takes an arm over by giving its wrist a
@@ -212,6 +222,12 @@ corrections.
     axis, so it can't bend backwards. Targets are relative to the chest, so
     they follow a lean. Each gesture eases in and out, handing the arm back
     to whatever the body is doing.
+  - A **stumble** is a gesture that also reaches below the waist: over the
+    torso and both arms it pitches the chest over and back, flings the
+    arms forward and then wide, and dips and tips the pelvis
+    (`Frame::sink`) while the ankle targets stay where the gait put them.
+    So a run keeps running underneath it, and a stumble never touches the
+    body channel.
   - A **looping** plan eases its last moments into its first frame.
   - The result is sampled at 30 fps and reduced to keys
     (`exchange::to_custom_clip`), so a plan makes an ordinary custom clip.

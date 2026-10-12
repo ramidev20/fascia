@@ -5,31 +5,35 @@
 //! are made of, so a planned motion is held to the same standard:
 //!
 //! - **The body** (pelvis and legs) is a sequence of segments, one per
-//!   gait, crouch, jump, fall or push, with idle standing filling the gaps.
+//!   gait, crouch, jump, fall, push or trip, with idle standing filling the
+//!   gaps.
 //!   Gaits come from `gait_frame` and the rest from `action_frame`, so feet
 //!   are IK-planted throughout. Changes blend the way `animation.rs` blends
 //!   clips: gait to gait by their parameters, keeping the feet in step;
 //!   anything else by easing out the offset from the pose being left
-//!   (inertial blending), over longer for a bigger change of height.
+//!   (inertial blending), over longer for a bigger change of height. A
+//!   moving gait stops with steps before anything else — except a trip,
+//!   which it runs straight into.
 //! - **Gestures** layer on top for the part of the body they drive. A lean
 //!   turns the chest, a look turns the head, and a reach or wave takes an
 //!   arm over by giving its wrist a target that the arm IK in `pose.rs`
 //!   reaches (targets are relative to the chest, so they follow a lean).
 //!   Each eases in and out, handing the arm back to whatever the body is
-//!   doing.
+//!   doing. A stumble is the one gesture that reaches below the waist: it
+//!   dips and tips the pelvis while the gait under it keeps the feet going.
 //!
 //! The result is sampled at `exchange::FPS` and reduced to keys, so what a
 //! plan makes is an ordinary custom clip the user can keep editing.
 
-use crate::action::{action_frame, Action, FALL, JUMP, PUSHED, REST};
+use crate::action::{action_frame, trip_time, Action, FALL, JUMP, PUSHED, REST, TRIP};
 use crate::animation::AnimationClip;
 use crate::exchange::{self, Baked, FPS};
 use crate::keyframe::CustomClip;
-use crate::pose::{gait_frame_legs, sense, smoothstep, Frame, Gait};
+use crate::pose::{gait_frame_legs, sample_keys, sense, smoothstep, Frame, Gait};
 use crate::rig::Rig;
 use crate::skeleton::Skeleton;
 use fascia_ai::plan::{
-    ActionKind, AnimationPlan, GaitKind, LookDirection, PlannedAction, ReachDirection,
+    ActionKind, AnimationPlan, GaitKind, LookDirection, PlannedAction, ReachDirection, TRIP_SECONDS,
 };
 use glam::{Quat, Vec3};
 
@@ -50,6 +54,11 @@ enum Body {
     },
     Fall,
     Pushed,
+    /// The keyed trip, spending `hold` seconds longer than its keys down on
+    /// its hands.
+    Trip {
+        hold: f32,
+    },
 }
 
 /// How a gait segment takes over from the gait before it: the gait's
@@ -205,8 +214,9 @@ fn idle() -> Body {
     Body::Gait { gait, rate }
 }
 
-/// The body motion an action drives, if it drives the body.
-fn body_of(kind: &ActionKind) -> Option<Body> {
+/// The body motion an action lasting `duration` seconds drives, if it
+/// drives the body.
+fn body_of(kind: &ActionKind, duration: f32) -> Option<Body> {
     Some(match kind {
         ActionKind::Gait { gait, speed } => {
             let gait = Gait::for_clip(gait_clip(*gait)).expect("every gait kind is a gait clip");
@@ -227,6 +237,9 @@ fn body_of(kind: &ActionKind) -> Option<Body> {
         },
         ActionKind::Fall => Body::Fall,
         ActionKind::Pushed => Body::Pushed,
+        ActionKind::Trip => Body::Trip {
+            hold: (duration - TRIP_SECONDS).max(0.0),
+        },
         _ => return None,
     })
 }
@@ -257,6 +270,11 @@ fn fade_seconds(action: &PlannedAction) -> f32 {
 /// second without the planted foot skating.
 const GAIT_ACCELERATION: f32 = 2.0;
 
+/// How long the change into a trip takes. A trip is sudden, and its first
+/// keys already carry a runner's lean, so the running pose only has a
+/// moment to hand over.
+const TRIP_BLEND_SECONDS: f32 = 0.2;
+
 /// How long a change of gait takes: long enough to change floor speed at
 /// `GAIT_ACCELERATION`, within limits.
 fn gait_change_seconds(from: (Gait, f32), to: (Gait, f32)) -> f32 {
@@ -269,7 +287,7 @@ impl<'a> Compiled<'a> {
         let mut body: Vec<(f32, f32, Body)> = plan
             .actions
             .iter()
-            .filter_map(|a| Some((a.start, a.end(), body_of(&a.kind)?)))
+            .filter_map(|a| Some((a.start, a.end(), body_of(&a.kind, a.duration)?)))
             .collect();
         body.sort_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -301,6 +319,10 @@ impl<'a> Compiled<'a> {
                 _ => None,
             })
             .collect();
+        let trips: Vec<bool> = spans
+            .iter()
+            .map(|(_, _, body)| matches!(body, Body::Trip { .. }))
+            .collect();
         let mut segments: Vec<Segment> = Vec::with_capacity(spans.len());
         let mut phase = 0.0;
         for (index, (start, end, body)) in spans.into_iter().enumerate() {
@@ -310,8 +332,11 @@ impl<'a> Compiled<'a> {
                 _ => None,
             };
             // A gait that's moving stops, with steps, before standing or
-            // whatever isn't a gait.
+            // whatever isn't a gait — except a trip, which is what happens
+            // when it doesn't stop.
+            let trips_next = trips.get(index + 1).copied().unwrap_or(false);
             let stops_next = match speeds.get(index + 1) {
+                _ if trips_next => false,
                 Some(Some(next)) => *next < 1e-3,
                 Some(None) => true,
                 None => false,
@@ -412,6 +437,7 @@ impl<'a> Compiled<'a> {
             }
             Body::Fall => action_frame(rig, &FALL, local, Some(AnimationClip::Fall.duration())),
             Body::Pushed => action_frame(rig, &PUSHED, local, None),
+            Body::Trip { hold } => action_frame(rig, &TRIP, trip_time(local, *hold), None),
         }
     }
 
@@ -420,6 +446,9 @@ impl<'a> Compiled<'a> {
     /// segment itself.
     fn blend_seconds(&self, rig: &Rig, index: usize) -> f32 {
         let segment = &self.segments[index];
+        if matches!(segment.body, Body::Trip { .. }) {
+            return TRIP_BLEND_SECONDS.min(segment.end - segment.start);
+        }
         let from = self.segment_frame(rig, index - 1, segment.start);
         let to = self.segment_frame(rig, index, segment.start);
         let distance = (from.pelvis_offset() - to.pelvis_offset()).length();
@@ -469,13 +498,13 @@ impl<'a> Compiled<'a> {
             .filter(|a| a.start <= time && time <= a.end())
             .collect();
         let order = |kind: &ActionKind| match kind {
-            ActionKind::Lean { .. } => 0,
+            ActionKind::Lean { .. } | ActionKind::Stumble { .. } => 0,
             ActionKind::Look { .. } | ActionKind::Nod { .. } | ActionKind::ShakeHead { .. } => 1,
             _ => 2,
         };
         let mut gestures: Vec<&PlannedAction> = running
             .into_iter()
-            .filter(|a| body_of(&a.kind).is_none())
+            .filter(|a| body_of(&a.kind, a.duration).is_none())
             .collect();
         gestures.sort_by_key(|a| order(&a.kind));
         for action in gestures {
@@ -657,11 +686,77 @@ fn apply_gesture(rig: &Rig, frame: &mut Frame, action: &PlannedAction, time: f32
                 frame.blend_arm(side, &arm, weight);
             }
         }
+        ActionKind::Stumble { severity } => {
+            stumble(rig, frame, *severity, local / action.duration);
+        }
         ActionKind::Gait { .. }
         | ActionKind::Crouch { .. }
         | ActionKind::Jump { .. }
         | ActionKind::Fall
-        | ActionKind::Pushed => {}
+        | ActionKind::Pushed
+        | ActionKind::Trip => {}
+    }
+}
+
+/// A stumble's shape over its length (`u` 0..1), at full severity. The
+/// lurch comes fast and the recovery overshoots upright before settling,
+/// the way a body throws itself back to get its feet under it again.
+mod stumbling {
+    /// How far the pelvis drops, in leg lengths.
+    pub const DROP: &[(f32, f32)] = &[
+        (0.0, 0.0),
+        (0.22, 0.1),
+        (0.4, 0.14),
+        (0.7, 0.03),
+        (1.0, 0.0),
+    ];
+    /// How far the pelvis and, further, the chest pitch forward, radians.
+    pub const TILT: &[(f32, f32)] = &[(0.0, 0.0), (0.3, 0.25), (0.6, -0.05), (1.0, 0.0)];
+    pub const LEAN: &[(f32, f32)] = &[
+        (0.0, 0.0),
+        (0.28, 0.6),
+        (0.42, 0.55),
+        (0.62, -0.14),
+        (0.8, 0.04),
+        (1.0, 0.0),
+    ];
+    /// Side bend toward the right shoulder, radians: a stumble is rarely
+    /// square.
+    pub const BEND: &[(f32, f32)] = &[(0.0, 0.0), (0.3, 0.12), (0.6, -0.08), (1.0, 0.0)];
+    /// How much of the arms the stumble takes from the gait...
+    pub const ARMS: &[(f32, f32)] = &[(0.0, 0.0), (0.14, 1.0), (0.72, 1.0), (1.0, 0.0)];
+    /// ...and how far they've gone from flung forward to held out wide.
+    pub const WIDE: &[(f32, f32)] = &[(0.0, 0.0), (0.3, 0.0), (0.5, 1.0), (1.0, 1.0)];
+}
+
+/// Layers a stumble `u` (0..1) of the way through onto `frame`, scaled by
+/// `severity`: the pelvis dips and tips with the planted feet left where
+/// they are, the chest pitches over and comes back, the head stays up
+/// looking where it's going, and the arms fling forward then out wide.
+fn stumble(rig: &Rig, frame: &mut Frame, severity: f32, u: f32) {
+    use stumbling::*;
+    let basis = rig.basis;
+    let at = |track: &[(f32, f32)]| sample_keys(track, u.clamp(0.0, 1.0), None);
+    frame.sink(rig, at(DROP) * severity, at(TILT) * severity);
+    let turn = turn_toward(basis.forward, basis.right, -basis.up, at(BEND) * severity)
+        * rig.lean(at(LEAN) * severity);
+    // The head goes only partway with the chest, so the eyes stay ahead.
+    frame.turn_upper_body(turn, Quat::IDENTITY.slerp(turn, 0.35));
+    let weight = at(ARMS) * severity.sqrt();
+    if weight <= 0.0 {
+        return;
+    }
+    let wide = at(WIDE);
+    let [forward, up, right] = frame.chest_axes(rig);
+    for side in 0..2 {
+        let out = if side == 0 { -right } else { right };
+        let flung = (forward * 0.9 - up * 0.25 + out * 0.35).normalize();
+        let balance = (out + up * 0.25 + forward * 0.2).normalize();
+        let aim = flung.lerp(balance, wide).normalize();
+        let pole = (-up + out * 0.5).lerp(-forward - up * 0.3, wide);
+        let target = frame.shoulder(rig, side) + aim * 0.9 * arm_length(rig, side);
+        let arm = frame.reaching_arm(rig, side, target, pole, 0.0);
+        frame.blend_arm(side, &arm, weight);
     }
 }
 
@@ -956,6 +1051,94 @@ mod tests {
         }
         let still = plan(json!([{ "type": "idle", "duration": 1 }, { "type": "nod" }]));
         assert!(Compiled::new(&still).notes().is_empty());
+    }
+
+    /// Tripping mid-sprint and running on, and stumbling without going
+    /// down, never sink into the floor, bend a joint backwards or pop.
+    #[test]
+    fn trips_and_stumbles_have_no_errors() {
+        let plans = [
+            json!([
+                { "type": "sprint", "duration": 3 },
+                { "type": "look", "direction": "left", "degrees": 70, "start": 1.4, "duration": 0.8 },
+                { "type": "trip", "duration": 2.6 },
+                { "type": "look", "direction": "left", "degrees": 75, "start": 3.6, "duration": 1 },
+                { "type": "sprint", "duration": 3 },
+            ]),
+            json!([
+                { "type": "run", "duration": 2 },
+                { "type": "trip" },
+                { "type": "run", "duration": 2 },
+            ]),
+            json!([
+                { "type": "sprint", "duration": 4 },
+                { "type": "stumble", "severity": 1, "start": 1 },
+                { "type": "look", "direction": "right", "start": 1.5, "duration": 1 },
+                { "type": "stumble", "severity": 0.3, "start": 2.6 },
+            ]),
+        ];
+        for actions in plans {
+            let plan = plan(actions);
+            for (character, rig) in test_characters() {
+                let report = evaluate_plan(&plan, &character, &rig);
+                assert!(report.valid(), "{:#?}", report.findings);
+            }
+        }
+    }
+
+    /// A gait runs straight into a trip instead of stopping first.
+    #[test]
+    fn a_trip_keeps_running() {
+        let plan = plan(json!([
+            { "type": "sprint", "duration": 2 },
+            { "type": "trip" },
+            { "type": "sprint", "duration": 2 },
+        ]));
+        let compiled = Compiled::new(&plan);
+        let gaits: Vec<&Segment> = compiled
+            .segments
+            .iter()
+            .filter(|s| matches!(s.body, Body::Gait { .. }))
+            .collect();
+        assert_eq!(gaits.len(), 2);
+        assert_eq!(
+            gaits[0].settle, 0.0,
+            "the sprint shouldn't stop before the trip"
+        );
+    }
+
+    /// A stumble lowers the pelvis and pitches the chest without touching
+    /// where the feet are.
+    #[test]
+    fn a_stumble_dips_without_moving_the_feet() {
+        let plain = plan(json!([{ "type": "run", "duration": 2 }]));
+        let stumbling = plan(json!([
+            { "type": "run", "duration": 2 },
+            { "type": "stumble", "severity": 1, "start": 0.5, "duration": 1 },
+        ]));
+        for (character, rig) in test_characters() {
+            let at = |plan: &AnimationPlan, time: f32| {
+                joint_positions(
+                    &character.skeleton,
+                    &Compiled::new(plan).frame(&rig, time).resolve(&rig),
+                )
+            };
+            // 40% of the way through, near the bottom of the dip.
+            let (a, b) = (at(&plain, 0.9), at(&stumbling, 0.9));
+            let up = rig.basis.up;
+            let pelvis = rig.pelvis.unwrap();
+            assert!(
+                (a[pelvis] - b[pelvis]).dot(up) > rig.leg_length() * 0.1,
+                "the pelvis should dip"
+            );
+            for leg in rig.legs.iter().flatten() {
+                let ankle = leg.foot.unwrap();
+                assert!(
+                    a[ankle].distance(b[ankle]) < rig.leg_length() * 0.02,
+                    "feet should stay where the run puts them"
+                );
+            }
+        }
     }
 
     /// Once knocked down the character stays down, rather than blending
